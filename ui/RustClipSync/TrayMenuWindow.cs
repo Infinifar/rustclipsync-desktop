@@ -11,6 +11,10 @@ namespace RustClipSync;
 
 internal sealed class TrayMenuWindow : Window
 {
+    private const int ExtendedWindowStyle = -20;
+    private const int LayeredWindow = 0x00080000;
+    private const uint UseLayerAlpha = 0x00000002;
+
     private readonly Grid anchor = new();
     private readonly MenuFlyout flyout = new() { ShouldConstrainToRootBounds = false };
     private readonly AgentClient agent = new() { Scope = "tray" };
@@ -24,12 +28,19 @@ internal sealed class TrayMenuWindow : Window
         Content = anchor;
         Title = "RustClipSync 托盘菜单";
 
-        var presenter = OverlappedPresenter.Create();
+        var presenter = OverlappedPresenter.CreateForContextMenu();
         presenter.SetBorderAndTitleBar(false, false);
-        presenter.IsResizable = false;
         presenter.IsAlwaysOnTop = true;
+        presenter.PreferredMinimumWidth = 1;
+        presenter.PreferredMinimumHeight = 1;
         AppWindow.SetPresenter(presenter);
         AppWindow.IsShownInSwitchers = false;
+
+        // The unbounded flyout paints in its own window. The anchor only supplies its position.
+        var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+        var extendedStyle = GetWindowLong(hwnd, ExtendedWindowStyle);
+        SetWindowLong(hwnd, ExtendedWindowStyle, extendedStyle | LayeredWindow);
+        SetLayeredWindowAttributes(hwnd, 0, 0, UseLayerAlpha);
 
         // Shell coordinates and the monitor work area are both in screen pixels.
         var area = DisplayArea.GetFromPoint(point, DisplayAreaFallback.Nearest).WorkArea;
@@ -103,4 +114,14 @@ internal sealed class TrayMenuWindow : Window
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern int MessageBox(IntPtr window, string text, string title, uint type);
+
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
+    private static extern int GetWindowLong(IntPtr window, int index);
+
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongW")]
+    private static extern int SetWindowLong(IntPtr window, int index, int value);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetLayeredWindowAttributes(IntPtr window, uint colorKey, byte alpha, uint flags);
 }

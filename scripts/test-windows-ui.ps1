@@ -95,6 +95,42 @@ $appearance = Get-Content "$env:LOCALAPPDATA/RustClipSync/appearance.json" -Raw 
 if ($appearance.theme -ne 'dark' -or $appearance.fontSize -ne 18 -or !$appearance.trayAcrylic) { throw 'Appearance choices were not saved' }
 Save-Screen 'appearance-dark'
 Assert-CenteredNavigation
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class TrayAnchorTest
+{
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string windowClass, string title);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+    [DllImport("user32.dll")] [return:MarshalAs(UnmanagedType.Bool)]
+    public static extern bool GetLayeredWindowAttributes(IntPtr window, out uint colorKey, out byte alpha, out uint flags);
+}
+'@
+$trayLauncher = Start-Process -FilePath $ui.Path -PassThru -ArgumentList @(
+    '--tray-menu', ([ScreenSize]::GetSystemMetrics(0) - 300), ([ScreenSize]::GetSystemMetrics(1) - 65), 'active')
+try {
+    if (!$trayLauncher.WaitForExit(10000) -or $trayLauncher.ExitCode -ne 0) { throw 'Tray activation did not redirect to the running UI' }
+} finally { $trayLauncher.Dispose() }
+$trayOpenQuery = [System.Windows.Automation.AndCondition]::new(
+    [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ProcessIdProperty, $ui.Id),
+    [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'TrayOpen'))
+$trayOpen = $null
+for ($attempt = 0; $attempt -lt 40; $attempt++) {
+    $trayOpen = [System.Windows.Automation.AutomationElement]::RootElement.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $trayOpenQuery)
+    if ($trayOpen -and !$trayOpen.Current.IsOffscreen) { break }
+    Start-Sleep -Milliseconds 250
+}
+if (!$trayOpen -or $trayOpen.Current.IsOffscreen) { throw 'Tray menu did not appear' }
+$trayAnchor = [TrayAnchorTest]::FindWindow([NullString]::Value, 'RustClipSync 托盘菜单')
+$trayPid = [uint32]0
+[TrayAnchorTest]::GetWindowThreadProcessId($trayAnchor, [ref]$trayPid) | Out-Null
+$key = [uint32]0; $alpha = [byte]255; $flags = [uint32]0
+if ($trayPid -ne $ui.Id -or ![TrayAnchorTest]::GetLayeredWindowAttributes($trayAnchor, [ref]$key, [ref]$alpha, [ref]$flags) -or ($flags -band 2) -eq 0 -or $alpha -ne 0) {
+    throw 'The tray anchor can paint a visible window below the menu'
+}
+$trayOpen.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+Start-Sleep -Milliseconds 400
+Write-Output 'PASS: Tray menu appears with an invisible native anchor.'
 Invoke-Control NavSettings
 $startup = Join-Path ([Environment]::GetFolderPath('Startup')) 'RustClipSync.lnk'
 if (Test-Path $startup) { throw 'Unexpected existing startup entry in disposable runner' }
