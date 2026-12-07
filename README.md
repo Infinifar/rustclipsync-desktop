@@ -1,7 +1,3 @@
-<p><img src="assets/omaclipsync.svg" alt="RustClipSync icon" width="64" height="64"></p>
-
-Version **0.5.3** uses rustclipsync-core **0.4.1** and wire protocol **3** at `/api/...`. Pair it with RustClipSync Server **3.0.1**; see the [release notes](releases/v0.5.3.md). Older clients need server 2.0.0.
-
 # RustClipSync Desktop
 
 English | [简体中文](README-zh.md)
