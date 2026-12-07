@@ -6,6 +6,12 @@
    <ResourceDictionary.MergedDictionaries>
     <XamlControlsResources xmlns="using:Microsoft.UI.Xaml.Controls" />
    </ResourceDictionary.MergedDictionaries>
+   <Style x:Key="TrayMenuSolidStyle" TargetType="MenuFlyoutPresenter">
+    <Setter Property="Background" Value="{ThemeResource SolidBackgroundFillColorBaseBrush}"/>
+   </Style>
+   <Style x:Key="TrayMenuAcrylicStyle" TargetType="MenuFlyoutPresenter">
+    <Setter Property="Background" Value="Transparent"/>
+   </Style>
   </ResourceDictionary>
  </Application.Resources>
 </Application>

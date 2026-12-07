@@ -90,8 +90,9 @@ $created = @(Get-RuntimeEvents | Where-Object kind -eq 'pages')
 if ($created[-1].detail -ne 'home,appearance') { throw 'Opening Appearance created unrelated settings or history controls' }
 Select-Combo ThemeChoice '深色'
 Select-Combo FontChoice '大'
+Select-Combo TrayMaterialChoice '磨砂玻璃（Windows 11）'
 $appearance = Get-Content "$env:LOCALAPPDATA/RustClipSync/appearance.json" -Raw | ConvertFrom-Json
-if ($appearance.theme -ne 'dark' -or $appearance.fontSize -ne 18) { throw 'Appearance choice was not saved' }
+if ($appearance.theme -ne 'dark' -or $appearance.fontSize -ne 18 -or !$appearance.trayAcrylic) { throw 'Appearance choices were not saved' }
 Save-Screen 'appearance-dark'
 Assert-CenteredNavigation
 Invoke-Control NavSettings

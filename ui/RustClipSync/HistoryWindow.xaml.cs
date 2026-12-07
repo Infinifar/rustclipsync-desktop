@@ -21,7 +21,7 @@ public sealed partial class HistoryWindow : Window
     }
     internal void ApplyAppearance(AppearanceSettings appearance)
     {
-        Root.RequestedTheme = appearance.Theme == "dark" ? ElementTheme.Dark : appearance.Theme == "light" ? ElementTheme.Light : ElementTheme.Default;
+        Root.RequestedTheme = appearance.RequestedTheme;
         Root.Resources["ControlContentThemeFontSize"] = (double)appearance.FontSize; Caption();
     }
     private void Caption() { var dark = Root.ActualTheme == ElementTheme.Dark ? 1 : 0; DwmSetWindowAttribute(WinRT.Interop.WindowNative.GetWindowHandle(this),20,ref dark,sizeof(int)); }

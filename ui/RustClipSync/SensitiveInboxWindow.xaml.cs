@@ -39,7 +39,7 @@ public sealed partial class SensitiveInboxWindow : Window
     internal void ApplyAppearance(AppearanceSettings appearance)
     {
         if (closed) return;
-        Root.RequestedTheme = appearance.Theme == "dark" ? ElementTheme.Dark : appearance.Theme == "light" ? ElementTheme.Light : ElementTheme.Default;
+        Root.RequestedTheme = appearance.RequestedTheme;
         Root.Resources["ControlContentThemeFontSize"] = (double)appearance.FontSize;
         SecretText.FontSize = appearance.FontSize;
         ApplyCaption();

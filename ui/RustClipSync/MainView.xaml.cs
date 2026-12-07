@@ -103,6 +103,7 @@ public sealed partial class MainView : UserControl
             {
                 ThemeChoice.SelectedIndex = appearance.Theme == "dark" ? 2 : appearance.Theme == "light" ? 1 : 0;
                 FontChoice.SelectedIndex = appearance.FontSize == 18 ? 2 : appearance.FontSize == 16 ? 1 : 0;
+                TrayMaterialChoice.SelectedIndex = appearance.TrayAcrylic ? 1 : 0;
             }
             RecordPages();
         }
@@ -408,7 +409,7 @@ public sealed partial class MainView : UserControl
     }
     private void ApplyAppearance()
     {
-        Root.RequestedTheme = appearance.Theme == "dark" ? ElementTheme.Dark : appearance.Theme == "light" ? ElementTheme.Light : ElementTheme.Default;
+        Root.RequestedTheme = appearance.RequestedTheme;
         Navigation.FontSize = appearance.FontSize; Root.Resources["ControlContentThemeFontSize"] = (double)appearance.FontSize;
         ApplyCaptionTheme();
         ((App)Application.Current).ApplyPopupAppearance(appearance);
@@ -423,7 +424,14 @@ public sealed partial class MainView : UserControl
     private void Appearance_Changed(object sender, SelectionChangedEventArgs e)
     {
         if (!initialized || updating) return;
-        try { appearance.Theme = (ThemeChoice.SelectedItem as ComboBoxItem)?.Tag as string ?? "system"; appearance.FontSize = int.Parse((FontChoice.SelectedItem as ComboBoxItem)?.Tag as string ?? "14", CultureInfo.InvariantCulture); appearance.Save(); ApplyAppearance(); }
+        try
+        {
+            appearance.Theme = (ThemeChoice.SelectedItem as ComboBoxItem)?.Tag as string ?? "system";
+            appearance.FontSize = int.Parse((FontChoice.SelectedItem as ComboBoxItem)?.Tag as string ?? "14", CultureInfo.InvariantCulture);
+            appearance.TrayAcrylic = TrayMaterialChoice.SelectedIndex == 1;
+            appearance.Save();
+            ApplyAppearance();
+        }
         catch { Show("无法保存外观", "请检查本地数据目录权限。", InfoBarSeverity.Error); }
     }
     private void ReadStartup()

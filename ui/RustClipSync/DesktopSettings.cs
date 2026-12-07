@@ -1,3 +1,4 @@
+using Microsoft.UI.Xaml;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
 using System.Text;
@@ -7,6 +8,13 @@ internal sealed class AppearanceSettings
 {
     public string Theme { get; set; } = "system";
     public int FontSize { get; set; } = 14;
+    public bool TrayAcrylic { get; set; }
+    internal ElementTheme RequestedTheme => Theme switch
+    {
+        "dark" => ElementTheme.Dark,
+        "light" => ElementTheme.Light,
+        _ => ElementTheme.Default
+    };
     internal static AppearanceSettings Load()
     {
         var path = Path.Combine(AgentClient.DataPath, "appearance.json");

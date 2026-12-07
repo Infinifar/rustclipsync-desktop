@@ -2,12 +2,15 @@ using Microsoft.UI.Xaml;
 using System.Runtime.InteropServices;
 using Microsoft.Windows.AppLifecycle;
 using Microsoft.UI.Dispatching;
+using System.Globalization;
+using Windows.Graphics;
 namespace RustClipSync;
 public partial class App : Application
 {
     private MainWindow? window;
     private HistoryWindow? history;
     private SensitiveInboxWindow? inbox;
+    private TrayMenuWindow? trayMenu;
     private AppInstance? instance;
     private bool launched;
     public App()
@@ -41,12 +44,35 @@ public partial class App : Application
     private void Show(string command)
     {
         var args = command.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        // Redirected launches from the unpackaged Windows App SDK include the executable path.
+        if (args.Length >= 4 && args[^4] == "--tray-menu")
+        {
+            var state = args[^1];
+            if (state is "paused" or "active" &&
+                int.TryParse(args[^3], NumberStyles.Integer, CultureInfo.InvariantCulture, out var left) &&
+                int.TryParse(args[^2], NumberStyles.Integer, CultureInfo.InvariantCulture, out var top))
+                ShowTrayMenu(new PointInt32(left, top), state == "paused");
+            return;
+        }
         if (args.Contains("--toggle-history"))
         {
             if (history is not null) { history.Close(); return; }
             history = new HistoryWindow(Appearance()); history.Closed += (_, _) => history = null; Focus(history); return;
         }
         if (args.Contains("--toggle-inbox")) { OpenInbox(true, true); return; }
+        OpenMainWindow();
+    }
+    private void ShowTrayMenu(PointInt32 point, bool paused)
+    {
+        if (trayMenu?.IsExecuting == true) return;
+        trayMenu?.Close();
+        var menu = new TrayMenuWindow(point, paused, Appearance(), OpenMainWindow);
+        trayMenu = menu;
+        menu.Closed += (_, _) => { if (trayMenu == menu) trayMenu = null; };
+        Focus(menu);
+    }
+    private void OpenMainWindow()
+    {
         if (window is null) { window = new MainWindow(); window.Closed += (_, _) => window = null; }
         Focus(window);
     }
