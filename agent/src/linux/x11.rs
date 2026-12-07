@@ -1,14 +1,13 @@
 //! Event-driven XFixes regular clipboard; bounded ICCCM INCR transfers.
-use super::clipboard::{self, Monitor, Observation, SharedCache};
+use super::clipboard::{self, MonitorContext, Observation, SharedCache};
 use crate::runtime::Control;
 use rustclipsync_core::{adapters::ClipboardError, MAX_TEXT_BYTES};
 use std::{
     collections::HashMap,
     io,
     sync::{
-        atomic::Ordering,
         mpsc::{self, SyncSender},
-        Arc,
+        Arc, Mutex,
     },
     time::{Duration, Instant},
 };
@@ -37,22 +36,29 @@ struct WriteRequest {
     text: String,
     id: String,
     sensitive: bool,
+    deadline: Instant,
     reply: SyncSender<Result<(), ClipboardError>>,
 }
+#[derive(Clone)]
 pub struct Writer(SyncSender<WriteRequest>);
 impl Writer {
     pub fn write(&self, text: &str, id: &str, sensitive: bool) -> Result<(), ClipboardError> {
         let (tx, rx) = mpsc::sync_channel(1);
+        let timeout = Duration::from_secs(7);
         self.0
             .try_send(WriteRequest {
                 text: text.into(),
                 id: id.into(),
                 sensitive,
+                deadline: Instant::now() + timeout,
                 reply: tx,
             })
             .map_err(|_| ClipboardError::Unavailable)?;
-        rx.recv_timeout(Duration::from_secs(7))
-            .map_err(|_| ClipboardError::Timeout)?
+        match rx.recv_timeout(timeout) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(ClipboardError::Timeout),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(ClipboardError::Unavailable),
+        }
     }
 }
 struct Context {
@@ -238,7 +244,11 @@ struct Transfer {
     offset: usize,
     expires: Instant,
 }
-pub fn start(cache: SharedCache, control: Arc<Control>) -> io::Result<(Writer, Monitor)> {
+pub(super) fn watch(
+    cache: &SharedCache,
+    control: &Control,
+    monitor: &MonitorContext,
+) -> io::Result<()> {
     let context = Context::new()?;
     let reader = Context::new()?;
     context
@@ -259,17 +269,67 @@ pub fn start(cache: SharedCache, control: Arc<Control>) -> io::Result<(Writer, M
         .map_err(io::Error::other)?
         .check()
         .map_err(io::Error::other)?;
-    context.connection.flush().map_err(io::Error::other)?;
-    let initial_owner = context.owner()?;
+    let owner_query = context
+        .connection
+        .get_selection_owner(context.atoms.CLIPBOARD)
+        .map_err(io::Error::other)?;
+    let baseline = owner_query.sequence_number();
+    let initial_owner = owner_query.reply().map_err(io::Error::other)?.owner;
+    clipboard::begin(cache, control, true);
+    let initial = reader.read(initial_owner);
+    if monitor.stopping() {
+        return Ok(());
+    }
+    clipboard::finish(cache, control, initial, true);
+    while !monitor.stopping() {
+        match context
+            .connection
+            .poll_for_event_with_sequence()
+            .map_err(io::Error::other)?
+        {
+            Some((Event::XfixesSelectionNotify(event), sequence))
+                if event.selection == context.atoms.CLIPBOARD && sequence >= baseline =>
+            {
+                clipboard::begin(cache, control, false);
+                let result = reader.read(event.owner);
+                if monitor.stopping() {
+                    return Ok(());
+                }
+                if matches!(
+                    result,
+                    Err(ClipboardError::Io(_) | ClipboardError::Platform)
+                ) {
+                    return Err(io::Error::other("X11 clipboard reader disconnected"));
+                }
+                clipboard::finish(cache, control, result, false);
+            }
+            None => std::thread::sleep(Duration::from_millis(10)),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn own(
+    available: &Mutex<Option<Writer>>,
+    control: &Control,
+    monitor: &MonitorContext,
+) -> io::Result<()> {
+    let context = Context::new()?;
     let (tx, rx) = mpsc::sync_channel::<WriteRequest>(4);
-    let shared = control.clone();
-    let thread = std::thread::spawn(move || {
-        clipboard::begin(&cache, &shared, true);
-        clipboard::finish(&cache, &shared, reader.read(initial_owner), true);
+    *available
+        .lock()
+        .map_err(|_| io::Error::other("clipboard writer lock"))? = Some(Writer(tx));
+    control.recheck_availability();
+    let result = (|| {
         let mut selection: Option<Selection> = None;
         let mut transfers: HashMap<(Window, Atom), Transfer> = HashMap::new();
-        while !shared.stop.load(Ordering::SeqCst) {
-            while let Ok(request) = rx.try_recv() {
+        while !monitor.stopping() {
+            if let Ok(request) = rx.try_recv() {
+                if Instant::now() >= request.deadline {
+                    let _ = request.reply.send(Err(ClipboardError::Timeout));
+                    continue;
+                }
                 let result = context
                     .connection
                     .set_selection_owner(context.window, context.atoms.CLIPBOARD, CURRENT_TIME)
@@ -292,39 +352,18 @@ pub fn start(cache: SharedCache, control: Arc<Control>) -> io::Result<(Writer, M
                 let _ = request.reply.send(result);
             }
             transfers.retain(|_, t| t.expires > Instant::now());
-            let event = match context.connection.poll_for_event() {
-                Ok(Some(event)) => event,
-                Ok(None) => {
+            let event = match context
+                .connection
+                .poll_for_event()
+                .map_err(io::Error::other)?
+            {
+                Some(event) => event,
+                None => {
                     std::thread::sleep(Duration::from_millis(10));
                     continue;
                 }
-                Err(_) => {
-                    clipboard::begin(&cache, &shared, false);
-                    clipboard::finish(&cache, &shared, Err(ClipboardError::Unavailable), false);
-                    shared.set_status("clipboard_error");
-                    break;
-                }
             };
             match event {
-                Event::XfixesSelectionNotify(e) if e.selection == context.atoms.CLIPBOARD => {
-                    clipboard::begin(&cache, &shared, false);
-                    let result = if e.owner == context.window {
-                        selection
-                            .as_ref()
-                            .map(|s| Observation {
-                                value: Some((
-                                    String::from_utf8_lossy(&s.text).into_owned(),
-                                    s.sensitive,
-                                )),
-                                marker: Some(s.id.clone()),
-                                unchanged: false,
-                            })
-                            .ok_or(ClipboardError::Unavailable)
-                    } else {
-                        reader.read(e.owner)
-                    };
-                    clipboard::finish(&cache, &shared, result, false);
-                }
                 Event::SelectionClear(_) => {
                     selection = None;
                 }
@@ -357,8 +396,13 @@ pub fn start(cache: SharedCache, control: Arc<Control>) -> io::Result<(Writer, M
                 _ => {}
             }
         }
-    });
-    Ok((Writer(tx), Monitor::new(control, None, thread)))
+        Ok(())
+    })();
+    if let Ok(mut writer) = available.lock() {
+        *writer = None;
+    }
+    control.notify();
+    result
 }
 fn serve(
     c: &Context,

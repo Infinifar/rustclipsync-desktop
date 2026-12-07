@@ -1113,7 +1113,7 @@ dependencies = [
 
 [[package]]
 name = "rustclipsync-agent"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "dbus",
  "dbus-secret-service",
@@ -1134,7 +1134,7 @@ dependencies = [
 
 [[package]]
 name = "rustclipsync-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "base64 0.22.1",
  "regex",

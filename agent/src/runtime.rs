@@ -57,6 +57,7 @@ pub struct Control {
     snapshot: Mutex<Snapshot>,
     commands: Mutex<VecDeque<Job>>,
     fatal: AtomicBool,
+    availability_changed: AtomicBool,
 }
 impl Control {
     pub fn new(config: &Config, wake: SyncSender<(u64, Event)>) -> Self {
@@ -82,10 +83,15 @@ impl Control {
             }),
             commands: Mutex::new(VecDeque::new()),
             fatal: AtomicBool::new(false),
+            availability_changed: AtomicBool::new(false),
         }
     }
     pub fn notify(&self) {
         let _ = self.wake.try_send((0, Event::Changed));
+    }
+    pub(crate) fn recheck_availability(&self) {
+        self.availability_changed.store(true, Ordering::SeqCst);
+        self.notify();
     }
     pub fn set_status(&self, status: &'static str) {
         if let Ok(mut current) = self.status.lock() {
@@ -114,7 +120,7 @@ impl Control {
             Command::ExportDiagnostics {} => {
                 let s = self.snapshot.lock().map_err(|_| "unavailable")?;
                 return Ok(
-                    json!({"version":env!("CARGO_PKG_VERSION"),"coreVersion":"0.4.0","state":*self.status.lock().map_err(|_|"unavailable")?,"paused":self.paused.load(Ordering::SeqCst),"pending":s.pending,"historyError":s.history_error}),
+                    json!({"version":env!("CARGO_PKG_VERSION"),"coreVersion":"0.4.1","state":*self.status.lock().map_err(|_|"unavailable")?,"paused":self.paused.load(Ordering::SeqCst),"pending":s.pending,"historyError":s.history_error}),
                 );
             }
             Command::Quit {} => return Ok(json!({})),
@@ -270,9 +276,9 @@ fn open_live(
     config: &Config,
     clipboard: PlatformClipboard,
     control: &Control,
+    key: [u8; 32],
 ) -> Result<LiveSession, SyncError> {
     let identity = config.identity();
-    let key = storage::load_key(dir, &identity)?;
     let history = LocalHistory::open(
         dir.join(format!("{identity}.history")),
         key,
@@ -318,6 +324,111 @@ fn receive_policy(session: &mut LiveSession, config: &Config) {
     session.clipboard.set_auto_apply_sensitive(apply);
     session.use_sensitive_inbox(!apply);
 }
+
+#[derive(Default)]
+struct Notifications {
+    worker: Option<Worker>,
+    generation: u64,
+}
+impl Notifications {
+    fn stop(&mut self) {
+        self.worker = None;
+    }
+
+    fn reap(&mut self) -> bool {
+        if self.worker.as_ref().is_some_and(Worker::is_finished) {
+            self.stop();
+            return true;
+        }
+        false
+    }
+
+    fn start_after_check(&mut self, start: impl FnOnce(u64) -> Worker) {
+        self.reap();
+        if self.worker.is_none() {
+            self.generation += 1;
+            self.worker = Some(start(self.generation));
+        }
+    }
+
+    fn accepts(&self, generation: u64) -> bool {
+        generation == 0 || (self.worker.is_some() && generation == self.generation)
+    }
+}
+
+struct RetrySchedule {
+    next: Instant,
+    delay: u64,
+}
+impl RetrySchedule {
+    fn now(&mut self) {
+        self.next = Instant::now();
+    }
+
+    fn advance(&mut self, after: Duration) {
+        self.delay = 1;
+        self.next = Instant::now() + after;
+    }
+
+    fn failed(&mut self) {
+        self.next = Instant::now() + Duration::from_secs(self.delay);
+        self.delay = (self.delay * 2).min(30);
+    }
+
+    fn wake(&mut self, paused: bool, blocked: bool, recovered: bool) {
+        if !paused && !blocked && (recovered || self.delay == 1) {
+            self.now();
+        }
+    }
+}
+
+fn blocks_automatic_retry(error: &SyncError) -> bool {
+    !error.is_retryable() && !matches!(error, SyncError::Clipboard(_))
+}
+
+#[cfg(all(target_os = "linux", not(feature = "check-windows")))]
+fn wait_for_existing_key(
+    control: &Control,
+    events: &Receiver<(u64, Event)>,
+    mut read: impl FnMut() -> io::Result<[u8; 32]>,
+) -> io::Result<Option<[u8; 32]>> {
+    let mut retry = RetrySchedule {
+        next: Instant::now(),
+        delay: 1,
+    };
+    while !control.stop.load(Ordering::SeqCst) {
+        match read() {
+            Ok(key) => return Ok((!control.stop.load(Ordering::SeqCst)).then_some(key)),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                control.set_status("storage_error");
+            }
+            Err(error) => return Err(error),
+        }
+        retry.failed();
+        while !control.stop.load(Ordering::SeqCst) {
+            let mut jobs = control
+                .commands
+                .lock()
+                .map_err(|_| io::Error::other("control queue"))?;
+            for job in jobs.drain(..) {
+                let _ = job.reply.try_send(Err("storage_error"));
+            }
+            drop(jobs);
+            let remaining = retry.next.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            if matches!(
+                events.recv_timeout(remaining),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            ) {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(None)
+}
+
 pub fn run(
     dir: PathBuf,
     mut config: Config,
@@ -347,12 +458,27 @@ fn run_inner(
     control: &Control,
     events: Receiver<(u64, Event)>,
 ) -> Result<(), SyncError> {
-    let mut session = open_live(dir, config, clipboard, control)?;
+    let identity = config.identity();
+    #[cfg(all(target_os = "linux", not(feature = "check-windows")))]
+    let Some(key) =
+        wait_for_existing_key(control, &events, || storage::existing_key(dir, &identity))?
+    else {
+        return Ok(());
+    };
+    #[cfg(any(windows, feature = "check-windows"))]
+    let key = storage::load_key(dir, &identity)?;
+    // Clipboard events gathered before the durable state is available establish a baseline.
+    let mut seen = control.generation.load(Ordering::SeqCst);
+    control.set_status("connecting");
+    let mut session = open_live(dir, config, clipboard, control, key)?;
     control.refresh(config, &session, None);
-    let mut worker = None;
-    let mut seen = 0;
-    let mut next = Instant::now();
-    let mut retry = 1;
+    let mut notifications = Notifications::default();
+    #[cfg(all(target_os = "linux", not(feature = "check-windows")))]
+    let mut clipboard_generation = 0;
+    let mut schedule = RetrySchedule {
+        next: Instant::now(),
+        delay: 1,
+    };
     let mut blocked = control.status.lock().is_ok_and(|state| {
         matches!(
             *state,
@@ -363,7 +489,7 @@ fn run_inner(
     while !control.stop.load(Ordering::SeqCst) {
         let paused = control.paused.load(Ordering::SeqCst);
         if config.paused != paused {
-            drop(worker.take());
+            notifications.stop();
             control.generation.fetch_add(1, Ordering::SeqCst);
             session.record_clear()?;
             seen = control.generation.load(Ordering::SeqCst);
@@ -372,14 +498,14 @@ fn run_inner(
             if let Ok(mut s) = control.snapshot.lock() {
                 s.revision += 1;
             }
-            if let Err(error) = session.set_sync_direction(config.server_direction(), paused) {
-                control.set_status(direction_report_status(&error));
-                blocked = matches!(
-                    classify(&error),
-                    "protocol_unsupported" | "direction_superseded" | "credentials"
-                );
+            let report = session.set_sync_direction(config.server_direction(), paused);
+            blocked = report.as_ref().is_err_and(blocks_automatic_retry);
+            match report {
+                Ok(()) => control.set_status(if paused { "paused" } else { "connecting" }),
+                Err(error @ SyncError::Storage(_)) => return Err(error),
+                Err(error) => control.set_status(direction_report_status(&error)),
             }
-            next = Instant::now();
+            schedule.advance(Duration::ZERO);
         }
         loop {
             let job = control
@@ -402,7 +528,7 @@ fn run_inner(
                 _ => false,
             };
             if direction_change {
-                drop(worker.take());
+                notifications.stop();
                 // Policy changes invalidate in-flight work, not synthesize a clipboard copy.
                 seen = control.generation.fetch_add(1, Ordering::SeqCst) + 1;
             }
@@ -426,7 +552,7 @@ fn run_inner(
                     ) {
                         blocked = false;
                     }
-                    next = Instant::now();
+                    schedule.advance(Duration::ZERO);
                 }
                 Err(error) => {
                     let state = classify(error);
@@ -440,7 +566,12 @@ fn run_inner(
                             | "direction_superseded"
                     ) {
                         blocked = true;
+                        notifications.stop();
                         control.set_status(state);
+                    } else if direction_change && error.is_retryable() {
+                        blocked = false;
+                        control.set_status(direction_report_status(error));
+                        schedule.failed();
                     }
                 }
             }
@@ -470,46 +601,17 @@ fn run_inner(
             }
         }
         let paused = control.paused.load(Ordering::SeqCst);
-        let generation = control.generation.load(Ordering::SeqCst);
-        if generation != seen {
-            seen = generation;
-            if !paused && config.uploads() {
-                match session.clipboard.observe(config.allow_sensitive) {
-                    Ok(o) if o.unchanged => {}
-                    Ok(o) => {
-                        if let Some((text, sensitive)) = o.value {
-                            session.record_local(
-                                &text,
-                                o.marker.as_deref(),
-                                sensitive,
-                                Instant::now(),
-                            )?;
-                        } else {
-                            session.record_clear()?;
-                        }
-                    }
-                    Err(ClipboardError::Sensitive) => {
-                        session.record_clear()?;
-                    }
-                    Err(error) => {
-                        session.record_clear()?;
-                        control.set_status("clipboard_error");
-                        if matches!(
-                            error,
-                            ClipboardError::Timeout
-                                | ClipboardError::Unavailable
-                                | ClipboardError::Io(_)
-                        ) {
-                            seen = generation.wrapping_sub(1);
-                            let _ = events.recv_timeout(Duration::from_millis(250));
-                            continue;
-                        }
-                    }
-                }
-            }
+        if control.availability_changed.swap(false, Ordering::SeqCst) {
+            schedule.wake(paused, blocked, true);
         }
-        if control.generation.load(Ordering::SeqCst) != seen {
-            continue;
+        if notifications.reap() {
+            schedule.wake(paused, blocked, false);
+        }
+        let generation = control.generation.load(Ordering::SeqCst);
+        if generation != seen
+            && (paused || !config.uploads() || observe_copy(&mut session, config, control)?)
+        {
+            seen = generation;
         }
         if Instant::now() >= cleanup {
             let now = unix_time();
@@ -525,103 +627,150 @@ fn run_inner(
             }
             cleanup = Instant::now() + Duration::from_secs(60);
         }
-        if paused && !blocked {
-            if Instant::now() >= next {
-                let result = session
-                    .set_sync_direction(config.server_direction(), true)
-                    .and_then(|_| session.flush(seen).map(|_| ()));
-                match result {
-                    Ok(()) => control.set_status("paused"),
-                    Err(error) => {
-                        control.set_status(direction_report_status(&error));
-                        blocked = matches!(
-                            classify(&error),
-                            "protocol_unsupported" | "direction_superseded" | "credentials"
-                        );
-                    }
-                }
-                next = Instant::now() + Duration::from_secs(config.interval_sec);
-            }
-        } else if !paused && !blocked && Instant::now() >= next {
+        if !blocked && Instant::now() >= schedule.next {
             let observed = seen;
             let operation = (|| {
+                #[cfg(all(target_os = "linux", not(feature = "check-windows")))]
+                {
+                    let current = session.clipboard.continuity_generation();
+                    if current != clipboard_generation {
+                        clipboard_generation = current;
+                        if !paused && config.uploads() {
+                            session.require_clipboard_confirmation();
+                        }
+                    }
+                }
                 session.check()?;
                 if control.stop.load(Ordering::SeqCst) {
-                    return Ok(Outcome::Current);
+                    return Ok(());
                 }
-                let uploaded = session.flush(observed)?;
+                if paused {
+                    session.flush(observed)?;
+                    return Ok(());
+                }
+                if config.downloads() {
+                    notifications.start_after_check(|generation| {
+                        Worker::start(
+                            session.remote.clone(),
+                            session.persisted.notification_identity(),
+                            generation,
+                            control.wake.clone(),
+                        )
+                    });
+                }
+                if control.generation.load(Ordering::SeqCst) != observed {
+                    return Err(SyncError::Clipboard(ClipboardError::Unavailable));
+                }
+                #[cfg(all(target_os = "linux", not(feature = "check-windows")))]
+                session
+                    .clipboard
+                    .confirm_available()
+                    .map_err(SyncError::Clipboard)?;
+                let uploaded = match session.flush(observed) {
+                    Err(SyncError::Conflict) if session.persisted.state.pending.is_some() => {
+                        session.recover_upload_conflict(observed)?
+                    }
+                    Err(SyncError::Expired) => {
+                        session.record_clear()?;
+                        session.flush(observed)?
+                    }
+                    result => result?,
+                };
                 control.refresh(config, &session, Some(&uploaded));
                 let downloaded = if config.downloads() && !control.stop.load(Ordering::SeqCst) {
+                    #[cfg(all(target_os = "linux", not(feature = "check-windows")))]
+                    session
+                        .clipboard
+                        .confirm_writer_available()
+                        .map_err(SyncError::Clipboard)?;
                     session.pull(observed, Instant::now())?
                 } else {
                     Outcome::Current
                 };
                 control.refresh(config, &session, Some(&downloaded));
-                Ok(downloaded)
+                Ok(())
             })();
             match operation {
                 Ok(_) => {
-                    retry = 1;
-                    control.set_status("connected");
-                    next = Instant::now() + Duration::from_secs(config.interval_sec);
-                    if worker.is_none() && config.downloads() {
-                        worker = Some(Worker::start(
-                            session.remote.clone(),
-                            session.persisted.notification_identity(),
-                            0,
-                            control.wake.clone(),
-                        ));
-                    }
-                    if !config.downloads() {
-                        drop(worker.take());
-                    }
-                    if let Some(worker) = &worker {
+                    control.set_status(if paused { "paused" } else { "connected" });
+                    if let Some(worker) = &notifications.worker {
                         worker.update(&session.persisted);
                     }
-                    if session.has_pending() {
-                        next = Instant::now() + Duration::from_millis(250);
-                    }
+                    schedule.advance(if !paused && session.has_pending() {
+                        Duration::from_millis(250)
+                    } else {
+                        Duration::from_secs(config.interval_sec)
+                    });
                 }
                 Err(error) => {
                     let state = classify(&error);
-                    control.set_status(state);
+                    control.set_status(if paused {
+                        direction_report_status(&error)
+                    } else {
+                        state
+                    });
                     if state == "storage_error" {
                         return Err(error);
                     }
-                    if matches!(
-                        state,
-                        "conflict"
-                            | "expired"
-                            | "re_pair"
-                            | "credentials"
-                            | "protocol_unsupported"
-                            | "direction_superseded"
-                    ) {
-                        blocked = true;
+                    blocked = blocks_automatic_retry(&error);
+                    if blocked {
+                        notifications.stop();
                     }
-                    if matches!(error, SyncError::Clipboard(_)) {
-                        // Core has already journaled uncertain writes. Retain its
-                        // direction, pending work and echo state while retrying.
-                        drop(worker.take());
-                    }
-                    next = Instant::now() + Duration::from_secs(retry);
-                    retry = (retry * 2).min(30);
+                    schedule.failed();
                 }
             }
         }
         control.refresh(config, &session, None);
-        let timeout = if paused || blocked {
+        let timeout = if blocked {
             Duration::from_secs(30)
         } else {
-            next.saturating_duration_since(Instant::now())
+            schedule
+                .next
+                .saturating_duration_since(Instant::now())
                 .min(Duration::from_secs(30))
         };
-        if events.recv_timeout(timeout).is_ok() && retry == 1 && !paused {
-            next = Instant::now();
+        if let Ok((generation, event)) = events.recv_timeout(timeout) {
+            if notifications.accepts(generation) {
+                schedule.wake(
+                    paused,
+                    blocked,
+                    generation != 0 && event == Event::Connected,
+                );
+            }
         }
     }
-    drop(worker);
     Ok(())
+}
+fn observe_copy(
+    session: &mut LiveSession,
+    config: &Config,
+    control: &Control,
+) -> Result<bool, SyncError> {
+    match session.clipboard.observe(config.allow_sensitive) {
+        Ok(o) if o.unchanged => {}
+        Ok(o) => {
+            if let Some((text, sensitive)) = o.value {
+                session.record_local(&text, o.marker.as_deref(), sensitive, Instant::now())?;
+            } else {
+                session.record_clear()?;
+            }
+        }
+        Err(ClipboardError::Sensitive) => {
+            session.record_clear()?;
+        }
+        Err(error) => {
+            control.set_status("clipboard_error");
+            if matches!(
+                error,
+                ClipboardError::Timeout | ClipboardError::Unavailable | ClipboardError::Io(_)
+            ) {
+                // Leave the generation unconsumed until the clipboard can be read.
+                return Ok(false);
+            }
+            session.record_clear()?;
+        }
+    }
+    Ok(true)
 }
 fn save_config(dir: &Path, config: &Config) -> Result<(), SyncError> {
     storage::atomic_write(
@@ -708,6 +857,10 @@ fn command(
             let outcome = if matches!(cmd, Command::PushNow {}) {
                 s.push_now(observed)?
             } else {
+                #[cfg(all(target_os = "linux", not(feature = "check-windows")))]
+                s.clipboard
+                    .confirm_writer_available()
+                    .map_err(SyncError::Clipboard)?;
                 s.record_clear()?;
                 s.flush(observed)?;
                 s.pull(observed, Instant::now())?
@@ -800,6 +953,9 @@ fn direction_report_status(error: &SyncError) -> &'static str {
     }
 }
 pub fn classify(error: &SyncError) -> &'static str {
+    if error.is_retryable() {
+        return "offline";
+    }
     match error {
         SyncError::Remote(Error::DirectionRequired) => "direction_unconfirmed",
         SyncError::Remote(Error::Protocol(error)) => {
@@ -830,7 +986,7 @@ pub fn classify(error: &SyncError) -> &'static str {
         SyncError::Remote(Error::Status(412)) => "settings_changed",
         SyncError::Remote(Error::Status(422)) => "history_error",
         SyncError::Remote(Error::Status(423)) => "shortcut_conflict",
-        _ => "offline",
+        SyncError::Remote(_) => "invalid_request",
     }
 }
 fn unix_time() -> u64 {
@@ -843,6 +999,128 @@ fn unix_time() -> u64 {
 #[cfg(test)]
 mod direction_tests {
     use super::*;
+
+    #[cfg(all(target_os = "linux", not(feature = "check-windows")))]
+    #[test]
+    fn startup_waits_for_an_available_key_but_stops_on_a_missing_one() {
+        let config = Config::new("https://example.invalid".into(), "keyring-fixture".into());
+        let (tx, events) = mpsc::sync_channel(8);
+        let control = Control::new(&config, tx);
+        let mut reads = 0;
+        let recovered = wait_for_existing_key(&control, &events, || {
+            reads += 1;
+            if reads == 1 {
+                Err(io::ErrorKind::WouldBlock.into())
+            } else {
+                Ok([3; 32])
+            }
+        })
+        .unwrap();
+        assert_eq!(recovered, Some([3; 32]));
+        assert_eq!(reads, 2);
+
+        let missing = wait_for_existing_key(&control, &events, || {
+            reads += 1;
+            assert_eq!(reads, 3, "a missing key is a terminal lookup result");
+            Err(io::ErrorKind::NotFound.into())
+        });
+        assert_eq!(missing.unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
+
+    #[cfg(all(target_os = "linux", not(feature = "check-windows")))]
+    #[test]
+    fn shutdown_interrupts_the_keyring_wait() {
+        let config = Config::new("https://example.invalid".into(), "keyring-fixture".into());
+        let (tx, events) = mpsc::sync_channel(8);
+        let control = Arc::new(Control::new(&config, tx));
+        let background = control.clone();
+        let (started, attempting) = mpsc::channel();
+        let (result, finished) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let key = wait_for_existing_key(&background, &events, || {
+                let _ = started.send(());
+                Err(io::ErrorKind::WouldBlock.into())
+            });
+            let _ = result.send(key);
+        });
+        attempting.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            control.execute(Command::SetPaused { paused: true }),
+            Err("storage_error")
+        );
+        control.stop.store(true, Ordering::SeqCst);
+        control.notify();
+        assert_eq!(
+            finished
+                .recv_timeout(Duration::from_millis(500))
+                .unwrap()
+                .unwrap(),
+            None
+        );
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn resume_wakes_unpaused_retry_without_ignoring_an_authoritative_block() {
+        let backoff = Instant::now() + Duration::from_secs(30);
+        let mut schedule = RetrySchedule {
+            next: backoff,
+            delay: 30,
+        };
+        schedule.wake(false, false, false);
+        schedule.wake(true, false, true);
+        schedule.wake(false, true, true);
+        assert_eq!(schedule.next, backoff);
+
+        schedule.wake(false, false, true);
+        assert!(schedule.next <= Instant::now());
+        assert_eq!(schedule.delay, 30);
+        assert!(!blocks_automatic_retry(&SyncError::Remote(
+            Error::SessionSuperseded
+        )));
+        assert!(blocks_automatic_retry(&SyncError::Epoch));
+    }
+
+    #[test]
+    fn an_exited_notification_worker_can_be_replaced_and_its_events_are_ignored() {
+        use rustclipsync_core::state::{random_uuid, Persisted, State};
+        let fixture = "https://example.invalid";
+        let client =
+            Arc::new(Client::new(fixture, "fixture".into(), String::new(), false).unwrap());
+        let persisted = Persisted {
+            server: fixture.into(),
+            token: String::new(),
+            paired: true,
+            inbox: None,
+            state: State::new(random_uuid().unwrap(), random_uuid().unwrap(), 0),
+        };
+        let (tx, rx) = mpsc::sync_channel(8);
+        let start =
+            |generation| Worker::start(client.clone(), persisted.clone(), generation, tx.clone());
+        let mut notifications = Notifications::default();
+        notifications.start_after_check(start);
+        let old = notifications.generation;
+        // No direction was configured for this intentionally terminal worker.
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            (old, Event::Disconnected)
+        );
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            (old, Event::Changed)
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !notifications.worker.as_ref().unwrap().is_finished() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        notifications.start_after_check(start);
+        let new = notifications.generation;
+        assert_ne!(old, new);
+        assert!(!notifications.accepts(old));
+        assert!(notifications.accepts(new));
+        assert!(notifications.accepts(0));
+    }
 
     #[test]
     fn explicit_local_forget_preserves_history_and_other_profile_files() {
@@ -981,7 +1259,7 @@ mod recovery_tests {
                 #[cfg(any(windows, feature = "check-windows"))]
                 let clipboard =
                     PlatformClipboard::new(0, platform::clipboard::Formats::register().unwrap());
-                let mut session = open_live(&dir, &config, clipboard, &control).unwrap();
+                let mut session = open_live(&dir, &config, clipboard, &control, key).unwrap();
                 for construction in 0..2 {
                     let error = session.check().unwrap_err();
                     assert!(
@@ -1000,7 +1278,8 @@ mod recovery_tests {
                     }
                     assert_eq!(*control.status.lock().unwrap(), "direction_unconfirmed");
                     if construction == 0 {
-                        session = open_live(&dir, &config, session.clipboard, &control).unwrap();
+                        session =
+                            open_live(&dir, &config, session.clipboard, &control, key).unwrap();
                     }
                 }
             }

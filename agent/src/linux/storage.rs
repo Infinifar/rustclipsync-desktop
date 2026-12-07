@@ -1,5 +1,5 @@
 //! Private XDG storage. Missing/corrupt keys never recreate an existing identity.
-use dbus_secret_service::{EncryptionType, SecretService};
+use dbus_secret_service::{EncryptionType, Error as SecretError, SecretService};
 use rustclipsync_core::{
     adapters::StateStore,
     state::{self, MAX_STATE},
@@ -144,30 +144,83 @@ impl StateStore for FileStateStore {
         atomic_write(&self.0, bytes)
     }
 }
-pub fn load_key(dir: &Path, identity: &str) -> io::Result<[u8; 32]> {
-    let failure =
-        |_| io::Error::other("Secret Service unavailable or locked; unlock the desktop keyring");
-    let service = SecretService::connect(EncryptionType::Dh).map_err(failure)?;
-    // Include the profile directory so temporary/test profiles never share production keys.
-    let profile = rustclipsync_core::hash(&dir.to_string_lossy());
-    let attrs = HashMap::from([
-        ("application", "rustclipsync-desktop"),
-        ("profile", profile.as_str()),
-        ("identity", identity),
-    ]);
-    let found = service.search_items(attrs.clone()).map_err(failure)?;
-    if !found.locked.is_empty() {
-        return Err(failure(dbus_secret_service::Error::Locked));
+fn keyring_error(error: SecretError) -> io::Error {
+    let temporarily_unavailable = match error {
+        SecretError::Locked | SecretError::Unavailable => true,
+        SecretError::Dbus(error) => matches!(
+            error.name(),
+            Some(
+                "org.freedesktop.Secret.Error.IsLocked"
+                    | "org.freedesktop.Secret.Error.NoSession"
+                    | "org.freedesktop.DBus.Error.ServiceUnknown"
+                    | "org.freedesktop.DBus.Error.NameHasNoOwner"
+                    | "org.freedesktop.DBus.Error.Disconnected"
+                    | "org.freedesktop.DBus.Error.NoServer"
+                    | "org.freedesktop.DBus.Error.FileNotFound"
+                    | "org.freedesktop.DBus.Error.NoReply"
+                    | "org.freedesktop.DBus.Error.Timeout"
+                    | "org.freedesktop.DBus.Error.TimedOut"
+            )
+        ),
+        _ => false,
+    };
+    if temporarily_unavailable {
+        io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "Secret Service unavailable or locked",
+        )
+    } else {
+        io::Error::other("Secret Service could not access the state key")
     }
-    if found.unlocked.len() > 1 {
-        return Err(io::Error::other("ambiguous state key"));
+}
+
+fn key_attributes<'a>(profile: &'a str, identity: &'a str) -> HashMap<&'a str, &'a str> {
+    HashMap::from([
+        ("application", "rustclipsync-desktop"),
+        ("profile", profile),
+        ("identity", identity),
+    ])
+}
+
+fn find_key(
+    service: &SecretService,
+    attributes: HashMap<&str, &str>,
+) -> io::Result<Option<[u8; 32]>> {
+    let found = service.search_items(attributes).map_err(keyring_error)?;
+    if found.unlocked.len() + found.locked.len() > 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ambiguous state key",
+        ));
+    }
+    if !found.locked.is_empty() {
+        return Err(keyring_error(SecretError::Locked));
     }
     if let Some(item) = found.unlocked.first() {
-        let secret = zeroize::Zeroizing::new(item.get_secret().map_err(failure)?);
-        return secret
+        let secret = zeroize::Zeroizing::new(item.get_secret().map_err(keyring_error)?);
+        let key = secret
             .as_slice()
             .try_into()
-            .map_err(|_| io::Error::other("invalid state key"));
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid state key"))?;
+        return Ok(Some(key));
+    }
+    Ok(None)
+}
+
+pub(crate) fn existing_key(dir: &Path, identity: &str) -> io::Result<[u8; 32]> {
+    let service = SecretService::connect(EncryptionType::Dh).map_err(keyring_error)?;
+    let profile = rustclipsync_core::hash(&dir.to_string_lossy());
+    find_key(&service, key_attributes(&profile, identity))?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "state key is missing"))
+}
+
+pub fn load_key(dir: &Path, identity: &str) -> io::Result<[u8; 32]> {
+    let service = SecretService::connect(EncryptionType::Dh).map_err(keyring_error)?;
+    // Include the profile directory so temporary/test profiles never share production keys.
+    let profile = rustclipsync_core::hash(&dir.to_string_lossy());
+    let attrs = key_attributes(&profile, identity);
+    if let Some(key) = find_key(&service, attrs.clone())? {
+        return Ok(key);
     }
     if reject_reparse(&dir.join(format!("{identity}.state")))?
         || reject_reparse(&dir.join(format!("{identity}.history")))?
@@ -177,9 +230,9 @@ pub fn load_key(dir: &Path, identity: &str) -> io::Result<[u8; 32]> {
         ));
     }
     let key = state::random_key()?;
-    let collection = service.get_default_collection().map_err(failure)?;
-    if collection.is_locked().map_err(failure)? {
-        return Err(io::Error::other("unlock the desktop keyring first"));
+    let collection = service.get_default_collection().map_err(keyring_error)?;
+    if collection.is_locked().map_err(keyring_error)? {
+        return Err(keyring_error(SecretError::Locked));
     }
     collection
         .create_item(
@@ -189,6 +242,33 @@ pub fn load_key(dir: &Path, identity: &str) -> io::Result<[u8; 32]> {
             false,
             "application/octet-stream",
         )
-        .map_err(failure)?;
+        .map_err(keyring_error)?;
     Ok(key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_availability_and_lock_errors_are_retryable() {
+        for name in [
+            "org.freedesktop.Secret.Error.IsLocked",
+            "org.freedesktop.DBus.Error.ServiceUnknown",
+        ] {
+            let error = SecretError::Dbus(dbus::Error::new_custom(name, "synthetic"));
+            assert_eq!(keyring_error(error).kind(), io::ErrorKind::WouldBlock);
+        }
+        for name in [
+            "org.freedesktop.Secret.Error.NoSuchObject",
+            "org.freedesktop.DBus.Error.AccessDenied",
+        ] {
+            let error = SecretError::Dbus(dbus::Error::new_custom(name, "synthetic"));
+            assert_ne!(keyring_error(error).kind(), io::ErrorKind::WouldBlock);
+        }
+        assert_ne!(
+            keyring_error(SecretError::Parse).kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
 }

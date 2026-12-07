@@ -195,7 +195,9 @@ unsafe extern "system" fn procedure(
             0
         }
         WM_POWERBROADCAST => {
-            control.notify();
+            if wparam == PBT_APMRESUMEAUTOMATIC as usize {
+                control.recheck_availability();
+            }
             1
         }
         STATUS_CHANGED => {

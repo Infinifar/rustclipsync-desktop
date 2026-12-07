@@ -1,6 +1,6 @@
 <p><img src="assets/omaclipsync.svg" alt="RustClipSync icon" width="64" height="64"></p>
 
-Version **0.5.0** uses rustclipsync-core **0.4.0** and wire protocol **3** at `/api/...`. Pair it with RustClipSync Server **3.0.0**; see the [release notes](releases/v0.5.0.md). Older clients need server 2.0.0.
+Version **0.5.3** uses rustclipsync-core **0.4.1** and wire protocol **3** at `/api/...`. Pair it with RustClipSync Server **3.0.1**; see the [release notes](releases/v0.5.3.md). Older clients need server 2.0.0.
 
 # RustClipSync Desktop
 
@@ -49,7 +49,7 @@ Temporary clipboard errors retain the configured synchronization session and ret
 
 Ordinary UI or background-process closure is offline, not logout. Explicit re-pairing or account replacement must confirm revocation of the previous direction session before replacing the local identity; a failed revocation is shown as unconfirmed. Server-side inactive direction state expires after 30 days. Reconnect backfill is only the latest eligible per-device message, after the latest direction ACK. Its retention window belongs to the server administration page, including the disable setting; the client does not choose or hardcode a backfill window. See the [direction protocol](https://github.com/Infinifar/rustclipsync-server/blob/main/docs/DIRECTION-PROTOCOL.md).
 
-Mobile apps and Fcitx input methods are released separately and are not part of this release batch. Verify their protocol-3 support before switching a shared server. Omaclipsync **0.4.0** is the matching Omarchy plugin release.
+Mobile 0.2.2, Fcitx keyboard 0.1.6 and Omaclipsync 0.4.2 also use wire protocol 3.
 
 ## Privacy
 

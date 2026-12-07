@@ -7,8 +7,12 @@ use std::{
     cell::Cell,
     collections::VecDeque,
     io,
-    sync::{atomic::Ordering, Arc, Mutex},
-    thread::JoinHandle,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 pub const ORIGIN: &str = "application/x-rustclipsync-v1-";
@@ -22,9 +26,11 @@ pub struct Observation {
 }
 #[derive(Default)]
 pub struct Cache {
-    pub pending: bool,
-    pub observation: Observation,
-    pub error: bool,
+    pending: bool,
+    observation: Observation,
+    error: bool,
+    watching: bool,
+    continuity_generation: u64,
 }
 pub type SharedCache = Arc<Mutex<Cache>>;
 pub struct PlatformClipboard {
@@ -35,51 +41,122 @@ pub struct PlatformClipboard {
 }
 enum Writer {
     Wayland,
-    X11(super::x11::Writer),
+    X11(Arc<Mutex<Option<super::x11::Writer>>>),
 }
 pub struct Monitor {
-    cancel: Option<wl_clipboard_rs::watch::CancelHandle>,
-    thread: Option<JoinHandle<()>>,
-    control: Arc<Control>,
+    context: Arc<MonitorContext>,
+    cache: SharedCache,
+    threads: Vec<JoinHandle<()>>,
 }
-impl Monitor {
-    pub(super) fn new(
-        control: Arc<Control>,
-        cancel: Option<wl_clipboard_rs::watch::CancelHandle>,
-        thread: JoinHandle<()>,
-    ) -> Self {
-        Self {
-            control,
-            cancel,
-            thread: Some(thread),
+pub(super) struct MonitorContext {
+    control: Arc<Control>,
+    stopped: AtomicBool,
+    cancel: Mutex<Option<wl_clipboard_rs::watch::CancelHandle>>,
+}
+impl MonitorContext {
+    pub(super) fn stopping(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst) || self.control.stop.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn set_cancel(&self, cancel: wl_clipboard_rs::watch::CancelHandle) {
+        if let Ok(mut slot) = self.cancel.lock() {
+            if self.stopping() {
+                cancel.cancel();
+            } else {
+                *slot = Some(cancel);
+            }
+        }
+    }
+
+    fn retry(&self, mut run: impl FnMut()) {
+        const FIRST_DELAY: Duration = Duration::from_millis(250);
+        let mut delay = FIRST_DELAY;
+        while !self.stopping() {
+            let started = Instant::now();
+            run();
+            if self.stopping() {
+                break;
+            }
+            if started.elapsed() >= Duration::from_secs(5) {
+                delay = FIRST_DELAY;
+            }
+            thread::park_timeout(delay);
+            delay = (delay * 2).min(Duration::from_secs(8));
         }
     }
 }
 impl Drop for Monitor {
     fn drop(&mut self) {
-        self.control.stop.store(true, Ordering::SeqCst);
-        self.control.notify();
-        if let Some(cancel) = &self.cancel {
-            cancel.cancel();
+        self.context.stopped.store(true, Ordering::SeqCst);
+        if let Ok(cancel) = self.context.cancel.lock() {
+            if let Some(cancel) = cancel.as_ref() {
+                cancel.cancel();
+            }
         }
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        for thread in &self.threads {
+            thread.thread().unpark();
         }
+        lost(&self.cache, &self.context.control);
     }
 }
 impl PlatformClipboard {
     pub fn start(control: Arc<Control>) -> io::Result<(Self, Monitor)> {
         let cache = Arc::new(Mutex::new(Cache::default()));
-        let (writer, monitor) = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-            (
-                Writer::Wayland,
-                super::wayland::start(cache.clone(), control)?,
-            )
-        } else if std::env::var_os("DISPLAY").is_some() {
-            let (writer, monitor) = super::x11::start(cache.clone(), control)?;
-            (Writer::X11(writer), monitor)
-        } else {
+        let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+        if !wayland && std::env::var_os("DISPLAY").is_none() {
             return Err(io::Error::other("no Wayland or X11 desktop session"));
+        }
+        let context = Arc::new(MonitorContext {
+            control,
+            stopped: AtomicBool::new(false),
+            cancel: Mutex::new(None),
+        });
+        let mut monitor = Monitor {
+            context: context.clone(),
+            cache: cache.clone(),
+            threads: Vec::new(),
+        };
+        let reader_cache = cache.clone();
+        let reader_context = context.clone();
+        monitor.threads.push(
+            thread::Builder::new()
+                .name("clipboard-monitor".into())
+                .spawn(move || {
+                    reader_context.retry(|| {
+                        let _ = if wayland {
+                            super::wayland::watch(
+                                &reader_cache,
+                                &reader_context.control,
+                                &reader_context,
+                            )
+                        } else {
+                            super::x11::watch(
+                                &reader_cache,
+                                &reader_context.control,
+                                &reader_context,
+                            )
+                        };
+                        if !reader_context.stopping() {
+                            lost(&reader_cache, &reader_context.control);
+                        }
+                    });
+                })?,
+        );
+        let writer = if wayland {
+            Writer::Wayland
+        } else {
+            let available = Arc::new(Mutex::new(None));
+            let writer = available.clone();
+            monitor.threads.push(
+                thread::Builder::new()
+                    .name("clipboard-writer".into())
+                    .spawn(move || {
+                        context.retry(|| {
+                            let _ = super::x11::own(&writer, &context.control, &context);
+                        });
+                    })?,
+            );
+            Writer::X11(available)
         };
         Ok((
             Self {
@@ -94,9 +171,33 @@ impl PlatformClipboard {
     pub fn set_auto_apply_sensitive(&self, enabled: bool) {
         self.auto.set(enabled);
     }
+    pub(crate) fn continuity_generation(&self) -> u64 {
+        self.cache
+            .lock()
+            .map_or(0, |cache| cache.continuity_generation)
+    }
+    pub(crate) fn confirm_available(&self) -> Result<(), ClipboardError> {
+        let cache = self.cache.lock().map_err(|_| ClipboardError::Unavailable)?;
+        if !cache.watching || cache.pending {
+            return Err(ClipboardError::Unavailable);
+        }
+        Ok(())
+    }
+    pub(crate) fn confirm_writer_available(&self) -> Result<(), ClipboardError> {
+        if let Writer::X11(writer) = &self.writer {
+            if writer
+                .lock()
+                .map_err(|_| ClipboardError::Unavailable)?
+                .is_none()
+            {
+                return Err(ClipboardError::Unavailable);
+            }
+        }
+        Ok(())
+    }
     pub fn observe(&self, allow_sensitive: bool) -> Result<Observation, ClipboardError> {
         let mut cache = self.cache.lock().map_err(|_| ClipboardError::Unavailable)?;
-        if cache.pending {
+        if cache.pending || !cache.watching {
             return Err(ClipboardError::Unavailable);
         }
         if cache.error {
@@ -147,14 +248,21 @@ impl PlatformClipboard {
         }
         match &self.writer {
             Writer::Wayland => super::wayland::write(text, id, sensitive),
-            Writer::X11(writer) => writer.write(text, id, sensitive),
+            Writer::X11(available) => {
+                let writer = available
+                    .lock()
+                    .map_err(|_| ClipboardError::Unavailable)?
+                    .clone()
+                    .ok_or(ClipboardError::Unavailable)?;
+                writer.write(text, id, sensitive)
+            }
         }
     }
 }
 impl Clipboard for PlatformClipboard {
     fn snapshot(&self, allow_sensitive: bool) -> Result<Option<(String, bool)>, ClipboardError> {
         let cache = self.cache.lock().map_err(|_| ClipboardError::Unavailable)?;
-        if cache.pending || cache.error {
+        if !cache.watching || cache.pending || cache.error {
             return Err(ClipboardError::Unavailable);
         }
         if !allow_sensitive
@@ -178,9 +286,9 @@ impl Clipboard for PlatformClipboard {
 pub(super) fn begin(cache: &SharedCache, control: &Control, initial: bool) {
     if let Ok(mut cache) = cache.lock() {
         cache.pending = true;
-    }
-    if !initial {
-        control.generation.fetch_add(1, Ordering::SeqCst);
+        if !initial {
+            control.generation.fetch_add(1, Ordering::SeqCst);
+        }
     }
 }
 pub(super) fn finish(
@@ -191,8 +299,10 @@ pub(super) fn finish(
 ) {
     if let Ok(mut cache) = cache.lock() {
         cache.pending = false;
+        cache.watching = true;
         match result {
-            Ok(o) => {
+            Ok(mut o) => {
+                o.unchanged |= initial;
                 cache.observation = o;
                 cache.error = false;
             }
@@ -202,9 +312,25 @@ pub(super) fn finish(
             }
         }
     }
-    if !initial {
+    if initial {
+        control.recheck_availability();
+    } else {
         control.notify();
     }
+}
+
+fn lost(cache: &SharedCache, control: &Control) {
+    if let Ok(mut cache) = cache.lock() {
+        if !cache.watching {
+            return;
+        }
+        cache.watching = false;
+        cache.pending = false;
+        cache.observation = Observation::default();
+        cache.continuity_generation += 1;
+        control.generation.fetch_add(1, Ordering::SeqCst);
+    }
+    control.notify();
 }
 pub(super) fn marker(types: &[String]) -> Option<String> {
     types
@@ -212,4 +338,60 @@ pub(super) fn marker(types: &[String]) -> Option<String> {
         .find_map(|t| t.strip_prefix(ORIGIN))
         .filter(|id| id.len() == 36 && id.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-'))
         .map(str::to_owned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    #[test]
+    fn recovered_baseline_is_readable_without_reporting_a_new_copy() {
+        let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+        let control = Control::new(
+            &Config::new("https://example.invalid".into(), "fixture".into()),
+            tx,
+        );
+        let clipboard = PlatformClipboard {
+            cache: Arc::new(Mutex::new(Cache::default())),
+            writer: Writer::Wayland,
+            written: Mutex::new(VecDeque::new()),
+            auto: Cell::new(false),
+        };
+        let selection = |value: &str| {
+            Ok(Observation {
+                value: Some((value.into(), false)),
+                ..Observation::default()
+            })
+        };
+
+        begin(&clipboard.cache, &control, true);
+        finish(&clipboard.cache, &control, selection("before outage"), true);
+        assert!(clipboard.observe(true).unwrap().unchanged);
+        assert_eq!(control.generation.load(Ordering::SeqCst), 0);
+        lost(&clipboard.cache, &control);
+        lost(&clipboard.cache, &control);
+        assert_eq!(clipboard.continuity_generation(), 1);
+        assert!(matches!(
+            clipboard.snapshot(true),
+            Err(ClipboardError::Unavailable)
+        ));
+
+        begin(&clipboard.cache, &control, true);
+        finish(
+            &clipboard.cache,
+            &control,
+            selection("changed during outage"),
+            true,
+        );
+        let recovered = clipboard.observe(true).unwrap();
+        assert!(recovered.unchanged);
+        assert_eq!(recovered.value.unwrap().0, "changed during outage");
+        assert_eq!(control.generation.load(Ordering::SeqCst), 1);
+
+        begin(&clipboard.cache, &control, false);
+        finish(&clipboard.cache, &control, selection("new copy"), false);
+        assert!(!clipboard.observe(true).unwrap().unchanged);
+        assert_eq!(control.generation.load(Ordering::SeqCst), 2);
+    }
 }

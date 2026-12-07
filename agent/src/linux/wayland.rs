@@ -1,11 +1,12 @@
 //! Native data-control access, independent of any QML shell or focused window.
-use super::clipboard::{self, Monitor, Observation, SharedCache, ORIGIN, SENSITIVE, TEXT_TYPES};
+use super::clipboard::{
+    self, MonitorContext, Observation, SharedCache, ORIGIN, SENSITIVE, TEXT_TYPES,
+};
 use crate::runtime::Control;
 use rustclipsync_core::{adapters::ClipboardError, MAX_TEXT_BYTES};
 use std::{
     io::{self, Read},
     os::fd::AsRawFd,
-    sync::{atomic::Ordering, Arc},
     time::{Duration, Instant},
 };
 use wl_clipboard_rs::{
@@ -13,61 +14,55 @@ use wl_clipboard_rs::{
     watch::{ClipboardEvent, ClipboardType, Watcher},
 };
 
-pub fn start(cache: SharedCache, control: Arc<Control>) -> io::Result<Monitor> {
+pub(super) fn watch(
+    cache: &SharedCache,
+    control: &Control,
+    monitor: &MonitorContext,
+) -> io::Result<()> {
     let mut watcher = Watcher::new(ClipboardType::Regular, paste::Seat::Unspecified)
         .map_err(|_| io::Error::other("Wayland data-control is unavailable; this compositor needs a supported clipboard integration"))?;
-    let cancel = watcher.cancel_handle();
-    let shared = control.clone();
-    let thread = std::thread::spawn(move || {
-        let mut initial = true;
-        loop {
-            let event = match watcher.next_event() {
-                Ok(Some(event)) => event,
-                Ok(None) => break,
-                Err(_) => {
-                    clipboard::begin(&cache, &shared, false);
-                    clipboard::finish(&cache, &shared, Err(ClipboardError::Unavailable), false);
-                    shared.set_status("clipboard_error");
-                    break;
-                }
-            };
-            if shared.stop.load(Ordering::SeqCst) {
-                break;
-            }
-            clipboard::begin(&cache, &shared, initial);
-            let result = match event {
-                ClipboardEvent::Cleared { .. } => Ok(Observation::default()),
-                ClipboardEvent::Changed {
-                    mime_types,
-                    mut offer,
-                    ..
-                } => {
-                    let mime = TEXT_TYPES
-                        .iter()
-                        .find(|m| mime_types.iter().any(|t| t == **m));
-                    if let Some(mime) = mime {
-                        let sensitive = mime_types.iter().any(|t| t == SENSITIVE);
-                        offer
-                            .receive(mime)
-                            .map_err(|_| ClipboardError::Unavailable)
-                            .and_then(|reader| {
-                                read_bounded(reader, MAX_TEXT_BYTES, Duration::from_secs(5))
-                            })
-                            .map(|text| Observation {
-                                value: Some((text, sensitive)),
-                                marker: clipboard::marker(&mime_types),
-                                unchanged: false,
-                            })
-                    } else {
-                        Ok(Observation::default())
-                    }
-                }
-            };
-            clipboard::finish(&cache, &shared, result, initial);
-            initial = false;
+    monitor.set_cancel(watcher.cancel_handle());
+    let mut initial = true;
+    while let Some(event) = watcher.next_event().map_err(io::Error::other)? {
+        if monitor.stopping() {
+            break;
         }
-    });
-    Ok(Monitor::new(control, Some(cancel), thread))
+        clipboard::begin(cache, control, initial);
+        let result = match event {
+            ClipboardEvent::Cleared { .. } => Ok(Observation::default()),
+            ClipboardEvent::Changed {
+                mime_types,
+                mut offer,
+                ..
+            } => {
+                let mime = TEXT_TYPES
+                    .iter()
+                    .find(|m| mime_types.iter().any(|t| t == **m));
+                if let Some(mime) = mime {
+                    let sensitive = mime_types.iter().any(|t| t == SENSITIVE);
+                    offer
+                        .receive(mime)
+                        .map_err(|_| ClipboardError::Unavailable)
+                        .and_then(|reader| {
+                            read_bounded(reader, MAX_TEXT_BYTES, Duration::from_secs(5))
+                        })
+                        .map(|text| Observation {
+                            value: Some((text, sensitive)),
+                            marker: clipboard::marker(&mime_types),
+                            unchanged: false,
+                        })
+                } else {
+                    Ok(Observation::default())
+                }
+            }
+        };
+        if monitor.stopping() {
+            break;
+        }
+        clipboard::finish(cache, control, result, initial);
+        initial = false;
+    }
+    Ok(())
 }
 pub fn write(text: &str, id: &str, sensitive: bool) -> Result<(), ClipboardError> {
     let mut sources = vec![
