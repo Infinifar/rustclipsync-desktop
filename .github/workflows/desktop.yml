@@ -14,6 +14,10 @@ on:
         description: Remove failed and timed-out runs after publishing
         type: boolean
         default: false
+      reissue_from:
+        description: Current release tag commit to replace after verification (full SHA)
+        type: string
+        default: ''
 permissions:
   contents: read
 concurrency:
@@ -95,3 +99,36 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/release.py cleanup
+  reissue:
+    name: Reissue existing release
+    needs: [version, windows, linux]
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.reissue_from != '' && !inputs.publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+    concurrency:
+      group: release-${{ needs.version.outputs.version }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: rustclipsync-*
+          path: dist/downloaded
+      - name: Assemble verified installers and checksums
+        run: python3 scripts/release.py prepare --artifacts dist/downloaded --output dist/reissue
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: rustclipsync-reissue-${{ needs.version.outputs.version }}
+          path: dist/reissue/
+          if-no-files-found: error
+      - name: Replace the specified release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REISSUE_FROM: ${{ inputs.reissue_from }}
+        run: python3 scripts/reissue_release.py dist/reissue

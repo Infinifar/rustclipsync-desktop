@@ -66,7 +66,7 @@ internal sealed class TrayMenuWindow : Window
         });
         flyout.Items.Add(open);
         flyout.Items.Add(pause);
-        flyout.Items.Add(new MenuFlyoutSeparator());
+        flyout.Items.Add(new MenuFlyoutSeparator { Padding = new Thickness(8, 2, 8, 2) });
         flyout.Items.Add(quit);
         ApplyAppearance(appearance);
         ApplySystemFont();
@@ -182,10 +182,11 @@ internal sealed class TrayMenuWindow : Window
         if (closed) return;
         var (family, size) = WindowsMenuFont.Read();
         var font = new FontFamily(family);
+        var compactSize = size > 11 ? Math.Max(11, size - 1) : size;
         foreach (var item in new[] { open, pause, quit })
         {
             if (item.FontFamily?.Source != family) item.FontFamily = font;
-            item.FontSize = size;
+            item.FontSize = compactSize;
         }
     }
 
@@ -203,7 +204,14 @@ internal sealed class TrayMenuWindow : Window
 
     private static MenuFlyoutItem Item(string automationId, string label, Symbol symbol)
     {
-        var item = new MenuFlyoutItem { Text = label, Icon = new SymbolIcon(symbol) };
+        var icon = new SymbolIcon(symbol)
+        {
+            RenderTransformOrigin = new Windows.Foundation.Point(0.5, 0.5),
+            RenderTransform = new ScaleTransform { ScaleX = 0.8125, ScaleY = 0.8125 }
+        };
+        var padding = new Thickness(8, 2, 8, 2);
+        var item = new MenuFlyoutItem { Text = label, Icon = icon, MinHeight = 24, Padding = padding };
+        item.Resources["MenuFlyoutItemThemePaddingNarrow"] = padding;
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(item, automationId);
         return item;
     }
