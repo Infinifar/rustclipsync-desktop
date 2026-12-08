@@ -25,6 +25,7 @@ $wizard = Start-Process $setup.FullName -ArgumentList @('/SP-','/SUPPRESSMSGBOXE
 try {
     $deadline = (Get-Date).AddSeconds(90)
     $verified = $false
+    $waitingFor = 'the installer finish page'
     do {
         Start-Sleep -Milliseconds 300
         if ($wizard.HasExited) { throw 'Interactive setup exited before its download buttons were verified' }
@@ -49,10 +50,17 @@ try {
             if ($finish) {
                 $net = $buttons | Where-Object { $_.Current.Name -eq '下载 .NET 10' } | Select-Object -First 1
                 $sdk = $buttons | Where-Object { $_.Current.Name -eq '下载 Windows 运行库' } | Select-Object -First 1
-                if (!$net -or !$sdk) { throw 'The completed installer is missing official download buttons' }
+                # Inno exposes Finish before CurPageChanged finishes showing the custom controls.
+                if (!$net -or !$sdk) {
+                    $waitingFor = 'both visible official download buttons'
+                    continue
+                }
                 if ($net.Current.BoundingRectangle.Right -gt $sdk.Current.BoundingRectangle.Left -or $sdk.Current.BoundingRectangle.Right -gt $finish.Current.BoundingRectangle.Left) { throw 'Dependency buttons overlap the finish button' }
                 $text = ($elements | ForEach-Object { $_.Current.Name }) -join "`n"
-                if ($text -notmatch '微软官方下载') { throw 'The completed installer does not explain when the downloads are needed' }
+                if ($text -notmatch '微软官方下载') {
+                    $waitingFor = 'the dependency download guidance'
+                    continue
+                }
                 $rect = $window.Current.BoundingRectangle
                 $bitmap = [Drawing.Bitmap]::new([int]$rect.Width,[int]$rect.Height)
                 $graphics = [Drawing.Graphics]::FromImage($bitmap)
@@ -70,7 +78,8 @@ try {
             if ($next) { Invoke-InstallerControl $next }
         }
     } while (!$verified -and (Get-Date) -lt $deadline)
-    if (!$verified -or !$wizard.WaitForExit(10000) -or $wizard.ExitCode -ne 0) { throw 'Interactive installer verification did not complete' }
+    if (!$verified) { throw "Timed out waiting for $waitingFor" }
+    if (!$wizard.WaitForExit(10000) -or $wizard.ExitCode -ne 0) { throw 'Interactive installer did not exit successfully' }
     Start-Sleep -Seconds 3
     foreach ($opened in @(Get-Process -Name RustClipSync -ErrorAction SilentlyContinue | Where-Object Path -eq (Join-Path $destination 'RustClipSync.exe'))) {
         $opened.CloseMainWindow() | Out-Null
