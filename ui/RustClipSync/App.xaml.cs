@@ -78,7 +78,7 @@ public partial class App : Application
     private TrayMenuWindow GetTrayMenu()
     {
         if (trayMenu is not null) return trayMenu;
-        var menu = new TrayMenuWindow(Appearance, OpenMainWindow);
+        var menu = new TrayMenuWindow(Appearance(), OpenMainWindow);
         trayMenu = menu;
         menu.Closed += (_, _) => { if (trayMenu == menu) trayMenu = null; };
         return menu;
@@ -95,7 +95,12 @@ public partial class App : Application
         Focus(inbox);
         if (minimizeMain && window?.AppWindow.Presenter is Microsoft.UI.Windowing.OverlappedPresenter presenter) presenter.Minimize();
     }
-    internal void ApplyPopupAppearance(AppearanceSettings appearance) { history?.ApplyAppearance(appearance); inbox?.ApplyAppearance(appearance); }
+    internal void ApplyPopupAppearance(AppearanceSettings appearance)
+    {
+        history?.ApplyAppearance(appearance);
+        inbox?.ApplyAppearance(appearance);
+        trayMenu?.ApplyAppearance(appearance);
+    }
     private static AppearanceSettings Appearance() { try { return AppearanceSettings.Load(); } catch { return new(); } }
     private static void Focus(Window window)
     {

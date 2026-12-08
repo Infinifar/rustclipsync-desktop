@@ -15,6 +15,7 @@ internal sealed class TrayMenuWindow : Window
     private const int ExtendedWindowStyle = -20;
     private const int LayeredWindow = 0x00080000;
     private const uint UseLayerAlpha = 0x00000002;
+    private const uint SettingChangeMessage = 0x001A;
     private const uint DestroyWindowMessage = 0x0082;
     private const string AgentProperty = "RustClipSync.TrayMenu.Agent";
     private static readonly uint OpenMessage = RegisterWindowMessage("RustClipSync.TrayMenu.Open");
@@ -26,16 +27,15 @@ internal sealed class TrayMenuWindow : Window
         AreOpenCloseAnimationsEnabled = false
     };
     private readonly AgentClient agent = new() { Scope = "tray" };
-    private readonly Func<AppearanceSettings> readAppearance;
     private readonly MenuFlyoutItem open, pause, quit;
+    private readonly FlyoutShowOptions showOptions = new() { ShowMode = FlyoutShowMode.Standard };
     private readonly WindowSubclass subclass;
     private Process? owner;
     private bool opening, paused, executing;
     private bool closed;
 
-    internal TrayMenuWindow(Func<AppearanceSettings> readAppearance, Action openMain)
+    internal TrayMenuWindow(AppearanceSettings appearance, Action openMain)
     {
-        this.readAppearance = readAppearance;
         subclass = ReceiveMessage;
         Content = anchor;
         Title = "RustClipSync 托盘菜单";
@@ -68,6 +68,8 @@ internal sealed class TrayMenuWindow : Window
         flyout.Items.Add(pause);
         flyout.Items.Add(new MenuFlyoutSeparator());
         flyout.Items.Add(quit);
+        ApplyAppearance(appearance);
+        ApplySystemFont();
 
         anchor.Loaded += (_, _) =>
         {
@@ -135,6 +137,8 @@ internal sealed class TrayMenuWindow : Window
             RemoveProp(hwnd, AgentProperty);
             RemoveWindowSubclass(hwnd, subclass, id);
         }
+        if (message == SettingChangeMessage)
+            DispatcherQueue.TryEnqueue(ApplySystemFont);
         return DefSubclassProc(hwnd, message, wParam, lParam);
     }
 
@@ -142,17 +146,27 @@ internal sealed class TrayMenuWindow : Window
     {
         if (closed || executing || opening || flyout.IsOpen) return;
         opening = true;
-        paused = isPaused;
-        pause.Text = paused ? "恢复同步" : "暂停同步";
-        ((SymbolIcon)pause.Icon).Symbol = paused ? Symbol.Play : Symbol.Pause;
+        if (paused != isPaused)
+        {
+            paused = isPaused;
+            pause.Text = paused ? "恢复同步" : "暂停同步";
+            ((SymbolIcon)pause.Icon).Symbol = paused ? Symbol.Play : Symbol.Pause;
+        }
 
         // Shell coordinates and the monitor work area are both in screen pixels.
         var area = DisplayArea.GetFromPoint(point, DisplayAreaFallback.Nearest).WorkArea;
         var x = Math.Clamp(point.X, area.X, area.X + area.Width - 1);
         var y = Math.Clamp(point.Y, area.Y, area.Y + area.Height - 1);
-        AppWindow.MoveAndResize(new RectInt32(x, y, 1, 1));
+        var position = AppWindow.Position;
+        if (position.X != x || position.Y != y) AppWindow.Move(new PointInt32(x, y));
 
-        var appearance = readAppearance();
+        Activate();
+        SetForegroundWindow(WinRT.Interop.WindowNative.GetWindowHandle(this));
+        if (opening && anchor.IsLoaded) ShowMenu();
+    }
+
+    internal void ApplyAppearance(AppearanceSettings appearance)
+    {
         anchor.RequestedTheme = appearance.RequestedTheme;
         var acrylic = appearance.TrayAcrylic && DesktopAcrylicController.IsSupported();
         if (flyout.MenuFlyoutPresenterStyle is null || acrylic != (flyout.SystemBackdrop is not null))
@@ -161,23 +175,24 @@ internal sealed class TrayMenuWindow : Window
             flyout.MenuFlyoutPresenterStyle = (Style)Application.Current.Resources[style];
             flyout.SystemBackdrop = acrylic ? new DesktopAcrylicBackdrop() : null;
         }
+    }
 
+    private void ApplySystemFont()
+    {
+        if (closed) return;
         var (family, size) = WindowsMenuFont.Read();
+        var font = new FontFamily(family);
         foreach (var item in new[] { open, pause, quit })
         {
-            if (item.FontFamily?.Source != family) item.FontFamily = new FontFamily(family);
+            if (item.FontFamily?.Source != family) item.FontFamily = font;
             item.FontSize = size;
         }
-
-        Activate();
-        SetForegroundWindow(WinRT.Interop.WindowNative.GetWindowHandle(this));
-        if (opening && anchor.IsLoaded) ShowMenu();
     }
 
     private void ShowMenu()
     {
         opening = false;
-        flyout.ShowAt(anchor, new FlyoutShowOptions { ShowMode = FlyoutShowMode.Standard });
+        flyout.ShowAt(anchor, showOptions);
     }
 
     private void Dismiss()
