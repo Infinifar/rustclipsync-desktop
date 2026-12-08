@@ -11,7 +11,7 @@ foreach ($entry in @(@{key=0x78;title='剪贴板历史'},@{key=0x79;title='敏�
     if (Find-ProductWindow 'RustClipSync') { throw 'Cold shortcut opened the main UI instead of only its requested popup' }
     Send-ProductShortcut $entry.key
     Wait-ProductWindow $entry.title $false | Out-Null
-    if (!$process.WaitForExit(10000) -or $process.ExitCode -ne 0) { throw 'Cold popup did not exit cleanly after repeated shortcut' }
+    if ($process.Id -ne $ui.Id -or $process.HasExited) { throw 'The shortcut popup did not use the resident UI process' }
 }
 $request = @{id=[Guid]::NewGuid().ToString();ipcVersion=1;method='getStatus';params=@{}} | ConvertTo-Json -Compress
 $snapshot = $request | & "$destination/rustclipsync-agent.exe" rpc | ConvertFrom-Json
@@ -23,4 +23,4 @@ if (!$result.ok) { throw 'Unable to unbind shortcuts' }
 Send-ProductShortcut 0x78
 Send-ProductShortcut 0x79
 if ((Find-ProductWindow '剪贴板历史') -or (Find-ProductWindow '敏感收件区')) { throw 'Disabled shortcuts still opened a window' }
-Write-Output 'PASS: Rust-owned global shortcuts work with the main UI closed; both cold popup processes exit on repeat.'
+Write-Output 'PASS: Rust-owned global shortcuts work with the main UI closed and dismiss both popups on repeat.'

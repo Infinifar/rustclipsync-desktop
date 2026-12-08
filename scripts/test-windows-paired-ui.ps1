@@ -113,15 +113,53 @@ if (!$stored.history.enabled -or $stored.history.days -ne 7) { throw 'WinUI sett
 . "$PSScriptRoot/test-windows-sensitive-ui.ps1"
 . "$PSScriptRoot/test-windows-shortcuts-ui.ps1"
 . "$PSScriptRoot/test-windows-runtime.ps1"
-# Closing the UI must leave exactly one background process; stop it explicitly.
+# Closing the main window leaves the reusable tray menu and one synchronization agent.
 $ui.CloseMainWindow() | Out-Null
-if (!$ui.WaitForExit(10000) -or $ui.ExitCode -ne 0) { throw 'Paired UI did not exit cleanly' }
+Wait-ProductWindow 'RustClipSync' $false | Out-Null
 $background = @(Get-Process -Name rustclipsync-agent -ErrorAction SilentlyContinue | Where-Object Path -eq (Join-Path $destination 'rustclipsync-agent.exe'))
 if ($background.Count -ne 1) { throw 'Closing UI did not preserve exactly one background process' }
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class TrayMenuTest
+{
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string windowClass, string title);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr GetProp(IntPtr window, string name);
+    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, uint message, UIntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
+}
+'@
+$agentWindow = [TrayMenuTest]::FindWindow('RustClipSync.Agent.Window', [NullString]::Value)
+$hostWindow = [TrayMenuTest]::FindWindow([NullString]::Value, 'RustClipSync 托盘菜单')
+if ($agentWindow -eq [IntPtr]::Zero -or $hostWindow -eq [IntPtr]::Zero -or [TrayMenuTest]::GetProp($hostWindow, 'RustClipSync.TrayMenu.Agent') -ne $agentWindow) {
+    throw 'The agent has no initialized tray menu after the main window closed'
+}
+foreach ($expected in @('恢复同步', '暂停同步')) {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    if (![TrayMenuTest]::PostMessage($agentWindow, 0x8001, [UIntPtr]::Zero, [IntPtr]::new(0x007b))) { throw 'Tray activation failed' }
+    $menuItem = $null
+    $query = [System.Windows.Automation.AndCondition]::new(
+        [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ProcessIdProperty, $ui.Id),
+        [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'TrayPause'))
+    do {
+        $menuItem = [System.Windows.Automation.AutomationElement]::RootElement.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $query)
+        if ($menuItem -and !$menuItem.Current.IsOffscreen) { break }
+        Start-Sleep -Milliseconds 30
+    } while ($timer.Elapsed.TotalSeconds -lt 5)
+    if (!$menuItem -or $menuItem.Current.IsOffscreen -or $menuItem.Current.Name -ne $expected) { throw "Tray menu did not show $expected" }
+    Write-Output "Tray menu callback to UI Automation: $($timer.ElapsedMilliseconds) ms"
+    if ([TrayMenuTest]::FindWindow([NullString]::Value, 'RustClipSync 托盘菜单') -ne $hostWindow) { throw 'Tray activation recreated the native window' }
+    $menuItem.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+    $deadline = (Get-Date).AddSeconds(8)
+    while ([TrayMenuTest]::IsWindowVisible($hostWindow) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 50 }
+    if ([TrayMenuTest]::IsWindowVisible($hostWindow)) { throw 'Tray menu did not hide after its action' }
+}
+Write-Output 'PASS: consecutive tray activations reused the initialized window and showed the current pause state.'
 . "$PSScriptRoot/test-windows-shortcuts-background.ps1"
 $request = @{id=[Guid]::NewGuid().ToString();ipcVersion=1;method='quit';params=@{}} | ConvertTo-Json -Compress
 $request | & "$destination/rustclipsync-agent.exe" rpc | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'Explicit background quit failed' }
 if (!$background[0].WaitForExit(10000)) { throw 'Background did not stop' }
+if (!$ui.WaitForExit(10000) -or $ui.ExitCode -ne 0) { throw 'The tray UI did not exit when the agent stopped' }
 if ((Get-Content "$data/config.json" -Raw | ConvertFrom-Json).user -ne 'fixture') { throw 'Pairing account changed unexpectedly' }
 Write-Output 'PASS: legacy config migration, real C# to Rust control/settings, private inbox redaction, persistent appearance and UI-independent background lifetime.'
