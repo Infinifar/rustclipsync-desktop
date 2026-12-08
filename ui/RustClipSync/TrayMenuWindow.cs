@@ -58,7 +58,7 @@ internal sealed class TrayMenuWindow : Window
         open = Item("TrayOpen", "打开 RustClipSync", Symbol.OpenPane);
         open.Click += (_, _) => openMain();
         pause = Item("TrayPause", "暂停同步", Symbol.Pause);
-        pause.Click += async (_, _) => await ExecuteAsync(() => agent.Call("setPaused", new { paused = !paused }));
+        pause.Click += async (_, _) => await ExecuteAsync(TogglePauseAsync);
         quit = Item("TrayQuit", "退出 RustClipSync", Symbol.Cancel);
         quit.Click += async (_, _) => await ExecuteAsync(async () =>
         {
@@ -191,6 +191,15 @@ internal sealed class TrayMenuWindow : Window
         var item = new MenuFlyoutItem { Text = label, Icon = new SymbolIcon(symbol) };
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(item, automationId);
         return item;
+    }
+
+    private async Task TogglePauseAsync()
+    {
+        try { await agent.Call("setPaused", new { paused = !paused }); }
+        catch (AgentError error) when (error.Code == "direction_unconfirmed")
+        {
+            // The agent has already saved the local pause state and will retry reporting it.
+        }
     }
 
     private async Task ExecuteAsync(Func<Task> action)
