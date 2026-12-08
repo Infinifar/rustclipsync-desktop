@@ -19,6 +19,8 @@ use windows_sys::Win32::{
 };
 const TRAY_CALLBACK: u32 = WM_APP + 1;
 const TRAY_ICON_ID: u32 = 1;
+const TRAY_WINDOW_TITLE: &str = "RustClipSync 托盘菜单";
+const TRAY_AGENT_PROPERTY: &str = "RustClipSync.TrayMenu.Agent";
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 const OPEN: usize = 1000;
 const PAUSE: usize = 1001;
@@ -29,6 +31,7 @@ struct Context {
     hotkeys: RefCell<Hotkeys>,
     show_tray: bool,
     tray_v4: Cell<bool>,
+    tray_open_message: u32,
 }
 pub struct Window {
     hwnd: HWND,
@@ -53,6 +56,9 @@ impl Window {
                 taskbar: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
                 show_tray,
                 tray_v4: Cell::new(false),
+                tray_open_message: RegisterWindowMessageW(
+                    wide("RustClipSync.TrayMenu.Open").as_ptr(),
+                ),
             });
             let hwnd = CreateWindowExW(
                 0,
@@ -104,6 +110,9 @@ impl Window {
     }
     pub fn formats(&self) -> io::Result<Formats> {
         Formats::register()
+    }
+    pub fn warm_tray_menu(&self) {
+        let _ = open_ui(&["--tray-host", &(self.hwnd as usize).to_string()]);
     }
     fn tray(&self, action: u32) -> bool {
         unsafe { tray(self.hwnd, &self._context, action) }
@@ -216,8 +225,8 @@ unsafe extern "system" fn procedure(
             // Version 4 sends the notification in the low word and the tray ID in the high word.
             match u32::from(lparam as u16) {
                 WM_LBUTTONDBLCLK | NIN_KEYSELECT => open_settings(),
-                WM_CONTEXTMENU => open_tray_menu(hwnd, control),
-                WM_RBUTTONUP if !context.tray_v4.get() => open_tray_menu(hwnd, control),
+                WM_CONTEXTMENU => open_tray_menu(hwnd, context),
+                WM_RBUTTONUP if !context.tray_v4.get() => open_tray_menu(hwnd, context),
                 _ => (),
             }
             0
@@ -282,7 +291,8 @@ fn open_ui(args: &[&str]) -> io::Result<u32> {
     Ok(std::process::Command::new(ui).args(args).spawn()?.id())
 }
 
-unsafe fn open_tray_menu(hwnd: HWND, control: &Control) {
+unsafe fn open_tray_menu(hwnd: HWND, context: &Context) {
+    let control = &context.control;
     let icon = NOTIFYICONIDENTIFIER {
         cbSize: mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
         hWnd: hwnd,
@@ -300,7 +310,12 @@ unsafe fn open_tray_menu(hwnd: HWND, control: &Control) {
     let paused = control.paused.load(Ordering::SeqCst);
     let state = if paused { "paused" } else { "active" };
     SetForegroundWindow(hwnd);
+    if post_tray_menu(hwnd, context.tray_open_message, point, paused) {
+        return;
+    }
     if let Ok(pid) = open_ui(&[
+        "--tray-host",
+        &(hwnd as usize).to_string(),
         "--tray-menu",
         &point.x.to_string(),
         &point.y.to_string(),
@@ -346,5 +361,32 @@ unsafe fn open_tray_menu(hwnd: HWND, control: &Control) {
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
         }
         _ => (),
+    }
+}
+
+unsafe fn post_tray_menu(agent: HWND, message: u32, point: POINT, paused: bool) -> bool {
+    if message == 0 {
+        return false;
+    }
+    let title = wide(TRAY_WINDOW_TITLE);
+    let property = wide(TRAY_AGENT_PROPERTY);
+    let mut window = ptr::null_mut();
+    loop {
+        window = FindWindowExW(ptr::null_mut(), window, ptr::null(), title.as_ptr());
+        if window.is_null() {
+            return false;
+        }
+        if GetPropW(window, property.as_ptr()) == agent {
+            let mut pid = 0;
+            GetWindowThreadProcessId(window, &mut pid);
+            if pid == 0 {
+                return false;
+            }
+            AllowSetForegroundWindow(pid);
+            // The desktop installer is x64. Send signed screen coordinates in
+            // the low words and the pause snapshot in the remaining WPARAM bits.
+            let wparam = ((u64::from(paused) << 32) | u64::from(point.x as u32)) as usize;
+            return PostMessageW(window, message, wparam, point.y as isize) != 0;
+        }
     }
 }

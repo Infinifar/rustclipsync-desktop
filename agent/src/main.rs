@@ -156,6 +156,7 @@ fn entry() -> io::Result<()> {
             let worker = std::thread::spawn(move || {
                 runtime::run(dir, config, clipboard, worker_control, receiver)
             });
+            window.warm_tray_menu();
             let result = window.message_loop();
             control.stop.store(true, Ordering::SeqCst);
             control.notify();

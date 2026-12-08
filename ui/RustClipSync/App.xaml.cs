@@ -44,6 +44,14 @@ public partial class App : Application
     private void Show(string command)
     {
         var args = command.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        var host = Array.LastIndexOf(args, "--tray-host");
+        if (host >= 0 && host + 1 < args.Length &&
+            long.TryParse(args[host + 1], NumberStyles.None, CultureInfo.InvariantCulture, out var handle) && handle > 0)
+        {
+            var agentWindow = new IntPtr(handle);
+            var owner = TrayMenuWindow.FindAgent(agentWindow);
+            if (owner is not null) GetTrayMenu().Attach(agentWindow, owner);
+        }
         // Redirected launches from the unpackaged Windows App SDK include the executable path.
         if (args.Length >= 4 && args[^4] == "--tray-menu")
         {
@@ -51,7 +59,12 @@ public partial class App : Application
             if (state is "paused" or "active" &&
                 int.TryParse(args[^3], NumberStyles.Integer, CultureInfo.InvariantCulture, out var left) &&
                 int.TryParse(args[^2], NumberStyles.Integer, CultureInfo.InvariantCulture, out var top))
-                ShowTrayMenu(new PointInt32(left, top), state == "paused");
+                GetTrayMenu().Open(new PointInt32(left, top), state == "paused");
+            return;
+        }
+        if (host >= 0)
+        {
+            if (window is null && history is null && inbox is null && trayMenu is null) Exit();
             return;
         }
         if (args.Contains("--toggle-history"))
@@ -62,14 +75,13 @@ public partial class App : Application
         if (args.Contains("--toggle-inbox")) { OpenInbox(true, true); return; }
         OpenMainWindow();
     }
-    private void ShowTrayMenu(PointInt32 point, bool paused)
+    private TrayMenuWindow GetTrayMenu()
     {
-        if (trayMenu?.IsExecuting == true) return;
-        trayMenu?.Close();
-        var menu = new TrayMenuWindow(point, paused, Appearance(), OpenMainWindow);
+        if (trayMenu is not null) return trayMenu;
+        var menu = new TrayMenuWindow(Appearance, OpenMainWindow);
         trayMenu = menu;
         menu.Closed += (_, _) => { if (trayMenu == menu) trayMenu = null; };
-        Focus(menu);
+        return menu;
     }
     private void OpenMainWindow()
     {

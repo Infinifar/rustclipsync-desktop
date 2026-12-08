@@ -77,12 +77,12 @@ internal sealed class AgentClient
         if (inbox.ValueKind == JsonValueKind.Null || inbox.GetProperty("id").GetString() != id) throw new AgentError("invalid_request");
         return (content.ToString(), offset < total);
     }
-    internal static Process? Find()
+    internal static Process? Find(uint? processId = null)
     {
         using var current = Process.GetCurrentProcess();
         foreach (var process in Process.GetProcessesByName("rustclipsync-agent"))
         {
-            try { if (process.SessionId == current.SessionId && string.Equals(process.MainModule?.FileName, AgentPath, StringComparison.OrdinalIgnoreCase)) return process; }
+            try { if ((processId is null || process.Id == processId) && process.SessionId == current.SessionId && string.Equals(process.MainModule?.FileName, AgentPath, StringComparison.OrdinalIgnoreCase)) return process; }
             catch { }
             process.Dispose();
         }

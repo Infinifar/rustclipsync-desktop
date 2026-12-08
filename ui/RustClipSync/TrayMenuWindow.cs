@@ -4,6 +4,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Media;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Windows.Graphics;
 
@@ -14,17 +15,28 @@ internal sealed class TrayMenuWindow : Window
     private const int ExtendedWindowStyle = -20;
     private const int LayeredWindow = 0x00080000;
     private const uint UseLayerAlpha = 0x00000002;
+    private const uint DestroyWindowMessage = 0x0082;
+    private const string AgentProperty = "RustClipSync.TrayMenu.Agent";
+    private static readonly uint OpenMessage = RegisterWindowMessage("RustClipSync.TrayMenu.Open");
 
     private readonly Grid anchor = new();
-    private readonly MenuFlyout flyout = new() { ShouldConstrainToRootBounds = false };
+    private readonly MenuFlyout flyout = new()
+    {
+        ShouldConstrainToRootBounds = false,
+        AreOpenCloseAnimationsEnabled = false
+    };
     private readonly AgentClient agent = new() { Scope = "tray" };
+    private readonly Func<AppearanceSettings> readAppearance;
+    private readonly MenuFlyoutItem open, pause, quit;
+    private readonly WindowSubclass subclass;
+    private Process? owner;
+    private bool opening, paused, executing;
     private bool closed;
 
-    internal bool IsExecuting { get; private set; }
-
-    internal TrayMenuWindow(PointInt32 point, bool paused, AppearanceSettings appearance, Action openMain)
+    internal TrayMenuWindow(Func<AppearanceSettings> readAppearance, Action openMain)
     {
-        anchor.RequestedTheme = appearance.RequestedTheme;
+        this.readAppearance = readAppearance;
+        subclass = ReceiveMessage;
         Content = anchor;
         Title = "RustClipSync 托盘菜单";
 
@@ -41,23 +53,13 @@ internal sealed class TrayMenuWindow : Window
         var extendedStyle = GetWindowLong(hwnd, ExtendedWindowStyle);
         SetWindowLong(hwnd, ExtendedWindowStyle, extendedStyle | LayeredWindow);
         SetLayeredWindowAttributes(hwnd, 0, 0, UseLayerAlpha);
+        AppWindow.Resize(new SizeInt32(1, 1));
 
-        // Shell coordinates and the monitor work area are both in screen pixels.
-        var area = DisplayArea.GetFromPoint(point, DisplayAreaFallback.Nearest).WorkArea;
-        var x = Math.Clamp(point.X, area.X, area.X + area.Width - 1);
-        var y = Math.Clamp(point.Y, area.Y, area.Y + area.Height - 1);
-        AppWindow.MoveAndResize(new RectInt32(x, y, 1, 1));
-
-        var acrylic = appearance.TrayAcrylic && DesktopAcrylicController.IsSupported();
-        var style = acrylic ? "TrayMenuAcrylicStyle" : "TrayMenuSolidStyle";
-        flyout.MenuFlyoutPresenterStyle = (Style)Application.Current.Resources[style];
-        if (acrylic) flyout.SystemBackdrop = new DesktopAcrylicBackdrop();
-
-        var open = Item("TrayOpen", "打开 RustClipSync", Symbol.OpenPane);
+        open = Item("TrayOpen", "打开 RustClipSync", Symbol.OpenPane);
         open.Click += (_, _) => openMain();
-        var pause = Item("TrayPause", paused ? "恢复同步" : "暂停同步", paused ? Symbol.Play : Symbol.Pause);
-        pause.Click += async (_, _) => await ExecuteAsync(async () => { await agent.Call("setPaused", new { paused = !paused }); });
-        var quit = Item("TrayQuit", "退出 RustClipSync", Symbol.Cancel);
+        pause = Item("TrayPause", "暂停同步", Symbol.Pause);
+        pause.Click += async (_, _) => await ExecuteAsync(() => agent.Call("setPaused", new { paused = !paused }));
+        quit = Item("TrayQuit", "退出 RustClipSync", Symbol.Cancel);
         quit.Click += async (_, _) => await ExecuteAsync(async () =>
         {
             if (!await agent.Stop()) throw new IOException();
@@ -67,11 +69,15 @@ internal sealed class TrayMenuWindow : Window
         flyout.Items.Add(new MenuFlyoutSeparator());
         flyout.Items.Add(quit);
 
-        anchor.Loaded += ShowMenu;
+        anchor.Loaded += (_, _) =>
+        {
+            if (opening) ShowMenu();
+            else if (owner is not null) AppWindow.Hide();
+        };
         // Click handlers must be able to finish their IPC even after the flyout dismisses.
         flyout.Closed += (_, _) => DispatcherQueue.TryEnqueue(() =>
         {
-            if (!closed && !IsExecuting) Close();
+            if (!closed && !opening && !flyout.IsOpen && !executing) Dismiss();
         });
         Closed += (_, _) =>
         {
@@ -80,10 +86,104 @@ internal sealed class TrayMenuWindow : Window
         };
     }
 
-    private void ShowMenu(object sender, RoutedEventArgs args)
+    internal static Process? FindAgent(IntPtr agentWindow)
     {
-        anchor.Loaded -= ShowMenu;
+        GetWindowThreadProcessId(agentWindow, out var processId);
+        return processId == 0 ? null : AgentClient.Find(processId);
+    }
+
+    internal void Attach(IntPtr agentWindow, Process process)
+    {
+        if (owner?.Id == process.Id)
+        {
+            process.Dispose();
+            return;
+        }
+        var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+        if (OpenMessage == 0 || !SetWindowSubclass(hwnd, subclass, 1, 0) ||
+            !SetProp(hwnd, AgentProperty, agentWindow))
+        {
+            RemoveWindowSubclass(hwnd, subclass, 1);
+            process.Dispose();
+            if (!opening && !AppWindow.IsVisible) Close();
+            return;
+        }
+        owner = process;
+        _ = CloseWhenAgentExits(process);
+        if (!anchor.IsLoaded && !AppWindow.IsVisible) AppWindow.Show(false);
+    }
+
+    private async Task CloseWhenAgentExits(Process process)
+    {
+        try { await process.WaitForExitAsync(); }
+        catch (InvalidOperationException) { }
+        finally { process.Dispose(); }
+        if (!closed && ReferenceEquals(owner, process)) Close();
+    }
+
+    private IntPtr ReceiveMessage(IntPtr hwnd, uint message, UIntPtr wParam, IntPtr lParam, UIntPtr id, UIntPtr data)
+    {
+        if (message == OpenMessage)
+        {
+            var packed = wParam.ToUInt64();
+            var point = new PointInt32(unchecked((int)packed), unchecked((int)lParam.ToInt64()));
+            DispatcherQueue.TryEnqueue(() => Open(point, (packed >> 32) != 0));
+            return IntPtr.Zero;
+        }
+        if (message == DestroyWindowMessage)
+        {
+            RemoveProp(hwnd, AgentProperty);
+            RemoveWindowSubclass(hwnd, subclass, id);
+        }
+        return DefSubclassProc(hwnd, message, wParam, lParam);
+    }
+
+    internal void Open(PointInt32 point, bool isPaused)
+    {
+        if (closed || executing || opening || flyout.IsOpen) return;
+        opening = true;
+        paused = isPaused;
+        pause.Text = paused ? "恢复同步" : "暂停同步";
+        ((SymbolIcon)pause.Icon).Symbol = paused ? Symbol.Play : Symbol.Pause;
+
+        // Shell coordinates and the monitor work area are both in screen pixels.
+        var area = DisplayArea.GetFromPoint(point, DisplayAreaFallback.Nearest).WorkArea;
+        var x = Math.Clamp(point.X, area.X, area.X + area.Width - 1);
+        var y = Math.Clamp(point.Y, area.Y, area.Y + area.Height - 1);
+        AppWindow.MoveAndResize(new RectInt32(x, y, 1, 1));
+
+        var appearance = readAppearance();
+        anchor.RequestedTheme = appearance.RequestedTheme;
+        var acrylic = appearance.TrayAcrylic && DesktopAcrylicController.IsSupported();
+        if (flyout.MenuFlyoutPresenterStyle is null || acrylic != (flyout.SystemBackdrop is not null))
+        {
+            var style = acrylic ? "TrayMenuAcrylicStyle" : "TrayMenuSolidStyle";
+            flyout.MenuFlyoutPresenterStyle = (Style)Application.Current.Resources[style];
+            flyout.SystemBackdrop = acrylic ? new DesktopAcrylicBackdrop() : null;
+        }
+
+        var (family, size) = WindowsMenuFont.Read();
+        foreach (var item in new[] { open, pause, quit })
+        {
+            if (item.FontFamily?.Source != family) item.FontFamily = new FontFamily(family);
+            item.FontSize = size;
+        }
+
+        Activate();
+        SetForegroundWindow(WinRT.Interop.WindowNative.GetWindowHandle(this));
+        if (opening && anchor.IsLoaded) ShowMenu();
+    }
+
+    private void ShowMenu()
+    {
+        opening = false;
         flyout.ShowAt(anchor, new FlyoutShowOptions { ShowMode = FlyoutShowMode.Standard });
+    }
+
+    private void Dismiss()
+    {
+        if (owner is null) Close();
+        else AppWindow.Hide();
     }
 
     private static MenuFlyoutItem Item(string automationId, string label, Symbol symbol)
@@ -95,8 +195,8 @@ internal sealed class TrayMenuWindow : Window
 
     private async Task ExecuteAsync(Func<Task> action)
     {
-        if (IsExecuting || closed) return;
-        IsExecuting = true;
+        if (executing || closed) return;
+        executing = true;
         try
         {
             await action();
@@ -108,7 +208,8 @@ internal sealed class TrayMenuWindow : Window
         }
         finally
         {
-            if (!closed) Close();
+            executing = false;
+            if (!closed && !flyout.IsOpen) Dismiss();
         }
     }
 
@@ -124,4 +225,14 @@ internal sealed class TrayMenuWindow : Window
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool SetLayeredWindowAttributes(IntPtr window, uint colorKey, byte alpha, uint flags);
+
+    private delegate IntPtr WindowSubclass(IntPtr window, uint message, UIntPtr wParam, IntPtr lParam, UIntPtr id, UIntPtr data);
+    [DllImport("comctl32.dll")] private static extern bool SetWindowSubclass(IntPtr window, WindowSubclass callback, UIntPtr id, UIntPtr data);
+    [DllImport("comctl32.dll")] private static extern bool RemoveWindowSubclass(IntPtr window, WindowSubclass callback, UIntPtr id);
+    [DllImport("comctl32.dll")] private static extern IntPtr DefSubclassProc(IntPtr window, uint message, UIntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern uint RegisterWindowMessage(string name);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool SetProp(IntPtr window, string name, IntPtr value);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr RemoveProp(IntPtr window, string name);
+    [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr window);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
 }
