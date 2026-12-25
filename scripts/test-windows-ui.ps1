@@ -119,6 +119,7 @@ for ($attempt = 0; $attempt -lt 40; $attempt++) {
     Start-Sleep -Milliseconds 250
 }
 if (!$trayOpen -or $trayOpen.Current.IsOffscreen) { throw 'Tray menu did not appear' }
+Start-Sleep -Milliseconds 250 # The automation tree can precede the first composited frame.
 Save-Screen 'tray-dark-acrylic'
 $trayHandle = [TrayWindowTest]::FindWindow([NullString]::Value, 'RustClipSync 托盘菜单')
 $trayWindow = [Windows.Automation.AutomationElement]::FromHandle($trayHandle)
@@ -128,12 +129,15 @@ if ($trayWindow.Current.ProcessId -ne $ui.Id -or $trayBounds.Bottom -gt ([Screen
     throw "Unexpected tray window owner or position: $trayBounds"
 }
 $previousBottom = $trayBounds.Top
+$firstRowHeight = $trayOpen.Current.BoundingRectangle.Height
 foreach ($trayId in @('TrayOpen', 'TrayPause', 'TrayQuit')) {
     $item = $trayWindow.FindFirst([Windows.Automation.TreeScope]::Descendants,
         [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty, $trayId))
     if (!$item -or $item.Current.IsOffscreen) { throw "Missing tray menu command: $trayId" }
     $row = $item.Current.BoundingRectangle
-    if (!$trayBounds.Contains($row) -or $row.Top -lt $previousBottom -or $row.Height -lt 22 * $trayScale) {
+    Write-Output "$trayId bounds: $row"
+    if (!$trayBounds.Contains($row) -or $row.Top -lt $previousBottom -or $row.Height -lt 22 * $trayScale -or
+        [Math]::Abs($row.Height - $firstRowHeight) -gt 1) {
         throw "Clipped or overlapping tray command $trayId in $trayBounds at $row"
     }
     $previousBottom = $row.Bottom

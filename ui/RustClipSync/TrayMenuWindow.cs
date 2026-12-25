@@ -15,6 +15,7 @@ internal sealed class TrayMenuWindow : Window
     private const int ImmersiveDarkMode = 20;
     private const int WindowCornerPreference = 33;
     private const int RoundCorners = 2;
+    private const string HomeGlyph = "\uE80F", PlayGlyph = "\uE768", PauseGlyph = "\uE769", CloseGlyph = "\uE8BB";
     private const uint SettingChangeMessage = 0x001A;
     private const uint DestroyWindowMessage = 0x0082;
     private const string AgentProperty = "RustClipSync.TrayMenu.Agent";
@@ -27,7 +28,8 @@ internal sealed class TrayMenuWindow : Window
         MinWidth = 136,
         IsDefaultShadowEnabled = false,
         CornerRadius = new CornerRadius(0),
-        BorderThickness = new Thickness(0)
+        Padding = new Thickness(0, 3, 0, 3),
+        BorderThickness = new Thickness(1)
     };
     private readonly AgentClient agent = new() { Scope = "tray" };
     private readonly MenuFlyoutItem open, pause, quit;
@@ -53,11 +55,11 @@ internal sealed class TrayMenuWindow : Window
 
         // DWM clips the whole window, including its backdrop, to the same outline.
         SetWindowAttribute(WindowCornerPreference, RoundCorners);
-        open = Item("TrayOpen", "打开主窗口", Symbol.Home);
+        open = Item("TrayOpen", "打开主窗口", HomeGlyph);
         open.Click += (_, _) => { Dismiss(); openMain(); };
-        pause = Item("TrayPause", "暂停同步", Symbol.Pause);
+        pause = Item("TrayPause", "暂停同步", PauseGlyph);
         pause.Click += async (_, _) => await ExecuteAsync(TogglePauseAsync);
-        quit = Item("TrayQuit", "退出程序", Symbol.Cancel);
+        quit = Item("TrayQuit", "退出程序", CloseGlyph);
         quit.Click += async (_, _) => await ExecuteAsync(async () =>
         {
             if (!await agent.Stop()) throw new IOException();
@@ -67,7 +69,7 @@ internal sealed class TrayMenuWindow : Window
         var items = new MenuFlyout().Items;
         items.Add(open);
         items.Add(pause);
-        items.Add(new MenuFlyoutSeparator { Padding = new Thickness(10, 2, 10, 2) });
+        items.Add(new MenuFlyoutSeparator { Padding = new Thickness(10, 2, 10, 2), MinHeight = 5 });
         items.Add(quit);
         menu.ItemsSource = items;
         Content = menu;
@@ -161,7 +163,7 @@ internal sealed class TrayMenuWindow : Window
         if (paused == value) return;
         paused = value;
         pause.Text = paused ? "恢复同步" : "暂停同步";
-        ((SymbolIcon)pause.Icon).Symbol = paused ? Symbol.Play : Symbol.Pause;
+        ((FontIcon)pause.Icon).Glyph = paused ? PlayGlyph : PauseGlyph;
     }
 
     private void PlaceMenu(PointInt32 point)
@@ -203,14 +205,33 @@ internal sealed class TrayMenuWindow : Window
     {
         if (closed) return;
         var (family, size) = WindowsMenuFont.Read();
-        var font = new FontFamily(family);
+        var font = new FontFamily($"{family}, Microsoft YaHei UI");
         foreach (var item in new[] { open, pause, quit })
         {
-            if (item.FontFamily?.Source != family) item.FontFamily = font;
+            item.FontFamily = font;
             item.FontSize = size;
         }
-        menu.Measure(new Windows.Foundation.Size(float.PositiveInfinity, float.PositiveInfinity));
-        menuSize = menu.DesiredSize;
+        MeasureMenu();
+    }
+
+    private void MeasureMenu()
+    {
+        // The presenter's ScrollViewer can report a smaller viewport before
+        // first activation. Measure the rows themselves, including the separator.
+        var available = new Windows.Foundation.Size(float.PositiveInfinity, float.PositiveInfinity);
+        menu.Measure(available);
+        double width = 0, height = 0;
+        foreach (FrameworkElement row in menu.Items)
+        {
+            row.Measure(available);
+            width = Math.Max(width, row.DesiredSize.Width);
+            height += row.DesiredSize.Height;
+        }
+        var border = menu.BorderThickness;
+        var padding = menu.Padding;
+        width += border.Left + border.Right + padding.Left + padding.Right;
+        height += border.Top + border.Bottom + padding.Top + padding.Bottom;
+        menuSize = new Windows.Foundation.Size(Math.Max(width, menu.MinWidth), height);
     }
 
     private void Dismiss()
@@ -222,12 +243,13 @@ internal sealed class TrayMenuWindow : Window
             DispatcherQueue.TryEnqueue(() => { if (!closed && !showing && owner is null) Close(); });
     }
 
-    private static MenuFlyoutItem Item(string automationId, string label, Symbol symbol)
+    private static MenuFlyoutItem Item(string automationId, string label, string glyph)
     {
         var item = new MenuFlyoutItem
         {
             Text = label,
-            Icon = new SymbolIcon(symbol),
+            Icon = new FontIcon { Glyph = glyph, FontSize = 14, Width = 16, Height = 16, IsTextScaleFactorEnabled = false },
+            CharacterSpacing = 30,
             Padding = new Thickness(10, 2, 12, 2),
             MinHeight = 26
         };
