@@ -1,4 +1,4 @@
-﻿#define AppVersion "0.5.6"
+﻿#define AppVersion "0.5.7"
 #ifndef BundleDir
  #define BundleDir "..\dist\bundle"
 #endif
