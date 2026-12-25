@@ -309,7 +309,6 @@ unsafe fn open_tray_menu(hwnd: HWND, context: &Context) {
     }
     let paused = control.paused.load(Ordering::SeqCst);
     let state = if paused { "paused" } else { "active" };
-    SetForegroundWindow(hwnd);
     if post_tray_menu(hwnd, context.tray_open_message, point, paused) {
         return;
     }
@@ -330,7 +329,7 @@ unsafe fn open_tray_menu(hwnd: HWND, context: &Context) {
     if menu.is_null() {
         return;
     }
-    AppendMenuW(menu, MF_STRING, OPEN, wide("打开 RustClipSync").as_ptr());
+    AppendMenuW(menu, MF_STRING, OPEN, wide("打开主窗口").as_ptr());
     let toggle = if paused {
         "恢复同步"
     } else {
@@ -338,7 +337,10 @@ unsafe fn open_tray_menu(hwnd: HWND, context: &Context) {
     };
     AppendMenuW(menu, MF_STRING, PAUSE, wide(toggle).as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
-    AppendMenuW(menu, MF_STRING, QUIT, wide("退出 RustClipSync").as_ptr());
+    AppendMenuW(menu, MF_STRING, QUIT, wide("退出程序").as_ptr());
+    // Only the fallback menu belongs to this window. The warm UI receives
+    // foreground permission directly, without activating the hidden agent.
+    SetForegroundWindow(hwnd);
     let selected = TrackPopupMenu(
         menu,
         TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,

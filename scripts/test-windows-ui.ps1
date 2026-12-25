@@ -98,12 +98,10 @@ Assert-CenteredNavigation
 Add-Type @'
 using System;
 using System.Runtime.InteropServices;
-public static class TrayAnchorTest
+public static class TrayWindowTest
 {
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string windowClass, string title);
-    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
-    [DllImport("user32.dll")] [return:MarshalAs(UnmanagedType.Bool)]
-    public static extern bool GetLayeredWindowAttributes(IntPtr window, out uint colorKey, out byte alpha, out uint flags);
+    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr window);
 }
 '@
 $trayLauncher = Start-Process -FilePath $ui.Path -PassThru -ArgumentList @(
@@ -122,16 +120,28 @@ for ($attempt = 0; $attempt -lt 40; $attempt++) {
 }
 if (!$trayOpen -or $trayOpen.Current.IsOffscreen) { throw 'Tray menu did not appear' }
 Save-Screen 'tray-dark-acrylic'
-$trayAnchor = [TrayAnchorTest]::FindWindow([NullString]::Value, 'RustClipSync 托盘菜单')
-$trayPid = [uint32]0
-[TrayAnchorTest]::GetWindowThreadProcessId($trayAnchor, [ref]$trayPid) | Out-Null
-$key = [uint32]0; $alpha = [byte]255; $flags = [uint32]0
-if ($trayPid -ne $ui.Id -or ![TrayAnchorTest]::GetLayeredWindowAttributes($trayAnchor, [ref]$key, [ref]$alpha, [ref]$flags) -or ($flags -band 2) -eq 0 -or $alpha -ne 0) {
-    throw 'The tray anchor can paint a visible window below the menu'
+$trayHandle = [TrayWindowTest]::FindWindow([NullString]::Value, 'RustClipSync 托盘菜单')
+$trayWindow = [Windows.Automation.AutomationElement]::FromHandle($trayHandle)
+$trayBounds = $trayWindow.Current.BoundingRectangle
+$trayScale = [TrayWindowTest]::GetDpiForWindow($trayHandle) / 96.0
+if ($trayWindow.Current.ProcessId -ne $ui.Id -or $trayBounds.Bottom -gt ([ScreenSize]::GetSystemMetrics(1) - 65)) {
+    throw "Unexpected tray window owner or position: $trayBounds"
 }
+$previousBottom = $trayBounds.Top
+foreach ($trayId in @('TrayOpen', 'TrayPause', 'TrayQuit')) {
+    $item = $trayWindow.FindFirst([Windows.Automation.TreeScope]::Descendants,
+        [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty, $trayId))
+    if (!$item -or $item.Current.IsOffscreen) { throw "Missing tray menu command: $trayId" }
+    $row = $item.Current.BoundingRectangle
+    if (!$trayBounds.Contains($row) -or $row.Top -lt $previousBottom -or $row.Height -lt 22 * $trayScale) {
+        throw "Clipped or overlapping tray command $trayId in $trayBounds at $row"
+    }
+    $previousBottom = $row.Bottom
+}
+if ($trayBounds.Bottom - $previousBottom -gt 8 * $trayScale) { throw 'Blank window below tray commands' }
 $trayOpen.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
 Start-Sleep -Milliseconds 400
-Write-Output 'PASS: Tray menu appears with an invisible native anchor.'
+Write-Output "PASS: one tray window fits all three commands at $trayBounds."
 Invoke-Control NavSettings
 $startup = Join-Path ([Environment]::GetFolderPath('Startup')) 'RustClipSync.lnk'
 if (Test-Path $startup) { throw 'Unexpected existing startup entry in disposable runner' }

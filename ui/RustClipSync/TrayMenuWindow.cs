@@ -2,43 +2,46 @@ using Microsoft.UI.Composition.SystemBackdrops;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
-using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Media;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Windows.Graphics;
+using Windows.System;
 
 namespace RustClipSync;
 
 internal sealed class TrayMenuWindow : Window
 {
-    private const int ExtendedWindowStyle = -20;
-    private const int LayeredWindow = 0x00080000;
-    private const uint UseLayerAlpha = 0x00000002;
+    private const int ImmersiveDarkMode = 20;
+    private const int WindowCornerPreference = 33;
+    private const int RoundCorners = 2;
     private const uint SettingChangeMessage = 0x001A;
     private const uint DestroyWindowMessage = 0x0082;
     private const string AgentProperty = "RustClipSync.TrayMenu.Agent";
     private static readonly uint OpenMessage = RegisterWindowMessage("RustClipSync.TrayMenu.Open");
 
-    private readonly Grid anchor = new();
-    private readonly MenuFlyout flyout = new()
+    private readonly IntPtr hwnd;
+    private readonly MenuFlyoutPresenter menu = new()
     {
-        ShouldConstrainToRootBounds = false,
-        AreOpenCloseAnimationsEnabled = false
+        Language = "zh-CN",
+        MinWidth = 136,
+        IsDefaultShadowEnabled = false,
+        CornerRadius = new CornerRadius(0),
+        BorderThickness = new Thickness(0)
     };
     private readonly AgentClient agent = new() { Scope = "tray" };
     private readonly MenuFlyoutItem open, pause, quit;
-    private readonly FlyoutShowOptions showOptions = new() { ShowMode = FlyoutShowMode.Standard };
     private readonly WindowSubclass subclass;
     private Process? owner;
-    private bool opening, paused, executing;
+    private Windows.Foundation.Size menuSize;
+    private bool showing, paused, executing;
     private bool closed;
 
     internal TrayMenuWindow(AppearanceSettings appearance, Action openMain)
     {
         subclass = ReceiveMessage;
-        Content = anchor;
         Title = "RustClipSync 托盘菜单";
+        hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
 
         var presenter = OverlappedPresenter.CreateForContextMenu();
         presenter.SetBorderAndTitleBar(false, false);
@@ -48,39 +51,40 @@ internal sealed class TrayMenuWindow : Window
         AppWindow.SetPresenter(presenter);
         AppWindow.IsShownInSwitchers = false;
 
-        // The unbounded flyout paints in its own window. The anchor only supplies its position.
-        var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
-        var extendedStyle = GetWindowLong(hwnd, ExtendedWindowStyle);
-        SetWindowLong(hwnd, ExtendedWindowStyle, extendedStyle | LayeredWindow);
-        SetLayeredWindowAttributes(hwnd, 0, 0, UseLayerAlpha);
-        AppWindow.Resize(new SizeInt32(1, 1));
-
-        open = Item("TrayOpen", "打开 RustClipSync", Symbol.OpenPane);
-        open.Click += (_, _) => openMain();
+        // DWM clips the whole window, including its backdrop, to the same outline.
+        SetWindowAttribute(WindowCornerPreference, RoundCorners);
+        open = Item("TrayOpen", "打开主窗口", Symbol.Home);
+        open.Click += (_, _) => { Dismiss(); openMain(); };
         pause = Item("TrayPause", "暂停同步", Symbol.Pause);
         pause.Click += async (_, _) => await ExecuteAsync(TogglePauseAsync);
-        quit = Item("TrayQuit", "退出 RustClipSync", Symbol.Cancel);
+        quit = Item("TrayQuit", "退出程序", Symbol.Cancel);
         quit.Click += async (_, _) => await ExecuteAsync(async () =>
         {
             if (!await agent.Stop()) throw new IOException();
         });
-        flyout.Items.Add(open);
-        flyout.Items.Add(pause);
-        flyout.Items.Add(new MenuFlyoutSeparator { Padding = new Thickness(8, 2, 8, 2) });
-        flyout.Items.Add(quit);
+        // Keep the native menu items attached to a single presenter. ShowAt/Hide
+        // would detach the items and recreate the popup surface on every click.
+        var items = new MenuFlyout().Items;
+        items.Add(open);
+        items.Add(pause);
+        items.Add(new MenuFlyoutSeparator { Padding = new Thickness(10, 2, 10, 2) });
+        items.Add(quit);
+        menu.ItemsSource = items;
+        Content = menu;
+        menu.ActualThemeChanged += (_, _) => ApplyWindowTheme();
         ApplyAppearance(appearance);
         ApplySystemFont();
 
-        anchor.Loaded += (_, _) =>
+        menu.PreviewKeyDown += (_, args) =>
         {
-            if (opening) ShowMenu();
-            else if (owner is not null) AppWindow.Hide();
+            if (args.Key != VirtualKey.Escape) return;
+            args.Handled = true;
+            Dismiss();
         };
-        // Click handlers must be able to finish their IPC even after the flyout dismisses.
-        flyout.Closed += (_, _) => DispatcherQueue.TryEnqueue(() =>
+        Activated += (_, args) =>
         {
-            if (!closed && !opening && !flyout.IsOpen && !executing) Dismiss();
-        });
+            if (args.WindowActivationState == WindowActivationState.Deactivated) Dismiss();
+        };
         Closed += (_, _) =>
         {
             closed = true;
@@ -101,18 +105,16 @@ internal sealed class TrayMenuWindow : Window
             process.Dispose();
             return;
         }
-        var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
         if (OpenMessage == 0 || !SetWindowSubclass(hwnd, subclass, 1, 0) ||
             !SetProp(hwnd, AgentProperty, agentWindow))
         {
             RemoveWindowSubclass(hwnd, subclass, 1);
             process.Dispose();
-            if (!opening && !AppWindow.IsVisible) Close();
+            if (!showing) Close();
             return;
         }
         owner = process;
         _ = CloseWhenAgentExits(process);
-        if (!anchor.IsLoaded && !AppWindow.IsVisible) AppWindow.Show(false);
     }
 
     private async Task CloseWhenAgentExits(Process process)
@@ -129,7 +131,8 @@ internal sealed class TrayMenuWindow : Window
         {
             var packed = wParam.ToUInt64();
             var point = new PointInt32(unchecked((int)packed), unchecked((int)lParam.ToInt64()));
-            DispatcherQueue.TryEnqueue(() => Open(point, (packed >> 32) != 0));
+            DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.High,
+                () => Open(point, (packed >> 32) != 0));
             return IntPtr.Zero;
         }
         if (message == DestroyWindowMessage)
@@ -144,91 +147,111 @@ internal sealed class TrayMenuWindow : Window
 
     internal void Open(PointInt32 point, bool isPaused)
     {
-        if (closed || executing || opening || flyout.IsOpen) return;
-        opening = true;
-        if (paused != isPaused)
-        {
-            paused = isPaused;
-            pause.Text = paused ? "恢复同步" : "暂停同步";
-            ((SymbolIcon)pause.Icon).Symbol = paused ? Symbol.Play : Symbol.Pause;
-        }
-
-        // Shell coordinates and the monitor work area are both in screen pixels.
-        var area = DisplayArea.GetFromPoint(point, DisplayAreaFallback.Nearest).WorkArea;
-        var x = Math.Clamp(point.X, area.X, area.X + area.Width - 1);
-        var y = Math.Clamp(point.Y, area.Y, area.Y + area.Height - 1);
-        var position = AppWindow.Position;
-        if (position.X != x || position.Y != y) AppWindow.Move(new PointInt32(x, y));
-
+        if (closed || showing) return;
+        SetPaused(isPaused);
+        PlaceMenu(point);
+        showing = true;
         Activate();
-        SetForegroundWindow(WinRT.Interop.WindowNative.GetWindowHandle(this));
-        if (opening && anchor.IsLoaded) ShowMenu();
+        if (GetForegroundWindow() != hwnd) SetForegroundWindow(hwnd);
+        open.Focus(FocusState.Pointer);
+    }
+
+    private void SetPaused(bool value)
+    {
+        if (paused == value) return;
+        paused = value;
+        pause.Text = paused ? "恢复同步" : "暂停同步";
+        ((SymbolIcon)pause.Icon).Symbol = paused ? Symbol.Play : Symbol.Pause;
+    }
+
+    private void PlaceMenu(PointInt32 point)
+    {
+        // XAML measures in DIPs. Both the shell point and work area use physical
+        // screen coordinates, including negative positions on secondary monitors.
+        var display = DisplayArea.GetFromPoint(point, DisplayAreaFallback.Nearest);
+        var area = display.WorkArea;
+        if (display.DisplayId.Value != DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Nearest).DisplayId.Value)
+            AppWindow.Move(new PointInt32(area.X, area.Y));
+        var scale = GetDpiForWindow(hwnd) / 96.0;
+        var gap = (int)Math.Round(4 * scale);
+        var width = Math.Min(area.Width, (int)Math.Ceiling(menuSize.Width * scale));
+        var height = Math.Min(area.Height, (int)Math.Ceiling(menuSize.Height * scale));
+        var x = Math.Clamp(point.X - width / 2, area.X, area.X + area.Width - width);
+        var y = point.Y - gap - height;
+        if (y < area.Y) y = point.Y + gap;
+        y = Math.Clamp(y, area.Y, Math.Max(area.Y, area.Y + area.Height - height - gap));
+        var bounds = new RectInt32(x, y, width, height);
+        if (AppWindow.Position.X != x || AppWindow.Position.Y != y ||
+            AppWindow.Size.Width != width || AppWindow.Size.Height != height)
+            AppWindow.MoveAndResize(bounds);
     }
 
     internal void ApplyAppearance(AppearanceSettings appearance)
     {
-        anchor.RequestedTheme = appearance.RequestedTheme;
+        menu.RequestedTheme = appearance.RequestedTheme;
         var acrylic = appearance.TrayAcrylic && DesktopAcrylicController.IsSupported();
-        if (flyout.MenuFlyoutPresenterStyle is null || acrylic != (flyout.SystemBackdrop is not null))
-        {
-            var style = acrylic ? "TrayMenuAcrylicStyle" : "TrayMenuSolidStyle";
-            flyout.MenuFlyoutPresenterStyle = (Style)Application.Current.Resources[style];
-            flyout.SystemBackdrop = acrylic ? new DesktopAcrylicBackdrop() : null;
-        }
+        var style = acrylic ? "TrayMenuAcrylicStyle" : "TrayMenuSolidStyle";
+        menu.Style = (Style)Application.Current.Resources[style];
+        if (acrylic != (SystemBackdrop is not null))
+            SystemBackdrop = acrylic ? new DesktopAcrylicBackdrop() : null;
+        ApplyWindowTheme();
     }
+
+    private void ApplyWindowTheme() => SetWindowAttribute(ImmersiveDarkMode, menu.ActualTheme == ElementTheme.Dark ? 1 : 0);
 
     private void ApplySystemFont()
     {
         if (closed) return;
         var (family, size) = WindowsMenuFont.Read();
         var font = new FontFamily(family);
-        var compactSize = size > 11 ? Math.Max(11, size - 1) : size;
         foreach (var item in new[] { open, pause, quit })
         {
             if (item.FontFamily?.Source != family) item.FontFamily = font;
-            item.FontSize = compactSize;
+            item.FontSize = size;
         }
-    }
-
-    private void ShowMenu()
-    {
-        opening = false;
-        flyout.ShowAt(anchor, showOptions);
+        menu.Measure(new Windows.Foundation.Size(float.PositiveInfinity, float.PositiveInfinity));
+        menuSize = menu.DesiredSize;
     }
 
     private void Dismiss()
     {
-        if (owner is null) Close();
-        else AppWindow.Hide();
+        if (closed || !showing) return;
+        showing = false;
+        AppWindow.Hide();
+        if (owner is null && !executing)
+            DispatcherQueue.TryEnqueue(() => { if (!closed && !showing && owner is null) Close(); });
     }
 
     private static MenuFlyoutItem Item(string automationId, string label, Symbol symbol)
     {
-        var icon = new SymbolIcon(symbol)
+        var item = new MenuFlyoutItem
         {
-            RenderTransformOrigin = new Windows.Foundation.Point(0.5, 0.5),
-            RenderTransform = new ScaleTransform { ScaleX = 0.8125, ScaleY = 0.8125 }
+            Text = label,
+            Icon = new SymbolIcon(symbol),
+            Padding = new Thickness(10, 2, 12, 2),
+            MinHeight = 26
         };
-        var padding = new Thickness(8, 2, 8, 2);
-        var item = new MenuFlyoutItem { Text = label, Icon = icon, MinHeight = 24, Padding = padding };
-        item.Resources["MenuFlyoutItemThemePaddingNarrow"] = padding;
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(item, automationId);
         return item;
     }
 
     private async Task TogglePauseAsync()
     {
-        try { await agent.Call("setPaused", new { paused = !paused }); }
+        var target = !paused;
+        try { await agent.Call("setPaused", new { paused = target }); }
         catch (AgentError error) when (error.Code == "direction_unconfirmed")
         {
             // The agent has already saved the local pause state and will retry reporting it.
         }
+        if (!closed) SetPaused(target);
     }
 
     private async Task ExecuteAsync(Func<Task> action)
     {
         if (executing || closed) return;
         executing = true;
+        Dismiss();
+        pause.IsEnabled = quit.IsEnabled = false;
         try
         {
             await action();
@@ -241,22 +264,21 @@ internal sealed class TrayMenuWindow : Window
         finally
         {
             executing = false;
-            if (!closed && !flyout.IsOpen) Dismiss();
+            if (!closed)
+            {
+                pause.IsEnabled = quit.IsEnabled = true;
+                if (owner is null && !showing) Close();
+            }
         }
     }
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern int MessageBox(IntPtr window, string text, string title, uint type);
 
-    [DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
-    private static extern int GetWindowLong(IntPtr window, int index);
-
-    [DllImport("user32.dll", EntryPoint = "SetWindowLongW")]
-    private static extern int SetWindowLong(IntPtr window, int index, int value);
-
-    [DllImport("user32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool SetLayeredWindowAttributes(IntPtr window, uint colorKey, byte alpha, uint flags);
+    private void SetWindowAttribute(int attribute, int value) => DwmSetWindowAttribute(hwnd, attribute, ref value, sizeof(int));
+    [DllImport("dwmapi.dll")] private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
+    [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr window);
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
 
     private delegate IntPtr WindowSubclass(IntPtr window, uint message, UIntPtr wParam, IntPtr lParam, UIntPtr id, UIntPtr data);
     [DllImport("comctl32.dll")] private static extern bool SetWindowSubclass(IntPtr window, WindowSubclass callback, UIntPtr id, UIntPtr data);
