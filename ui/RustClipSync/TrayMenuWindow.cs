@@ -15,7 +15,7 @@ internal sealed class TrayMenuWindow : Window
     private const int ImmersiveDarkMode = 20;
     private const int WindowCornerPreference = 33;
     private const int RoundCorners = 2;
-    private const string HomeGlyph = "\uE80F", PlayGlyph = "\uE768", PauseGlyph = "\uE769", CloseGlyph = "\uE8BB";
+    private const string HomeGlyph = "\uE80F", PlayGlyph = "\uE768", PauseGlyph = "\uE769", CloseGlyph = "\uE711";
     private const uint SettingChangeMessage = 0x001A;
     private const uint DestroyWindowMessage = 0x0082;
     private const string AgentProperty = "RustClipSync.TrayMenu.Agent";

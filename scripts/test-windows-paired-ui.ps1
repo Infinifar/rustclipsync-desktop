@@ -130,6 +130,26 @@ public static class TrayMenuTest
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr GetProp(IntPtr window, string name);
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, uint message, UIntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] private static extern IntPtr GetDC(IntPtr window);
+    [DllImport("user32.dll")] private static extern int ReleaseDC(IntPtr window, IntPtr dc);
+    [DllImport("gdi32.dll")] private static extern uint GetPixel(IntPtr dc, int x, int y);
+
+    public static uint ScreenColor(int x, int y) {
+        var dc = GetDC(IntPtr.Zero);
+        try { return GetPixel(dc, x, y); }
+        finally { ReleaseDC(IntPtr.Zero, dc); }
+    }
+
+    // Sample the solid background beside the label independently of UI Automation.
+    public static System.Threading.Tasks.Task<long> WaitForPaint(System.Diagnostics.Stopwatch timer, int x, int y, uint color) {
+        return System.Threading.Tasks.Task.Run(() => {
+            while (timer.ElapsedMilliseconds < 1000) {
+                if (ScreenColor(x, y) == color) return timer.ElapsedMilliseconds;
+                System.Threading.Thread.Sleep(2);
+            }
+            return -1L;
+        });
+    }
 }
 '@
 $agentWindow = [TrayMenuTest]::FindWindow('RustClipSync.Agent.Window', [NullString]::Value)
@@ -141,29 +161,45 @@ $trayKeys = New-Object -ComObject WScript.Shell
 $query = [System.Windows.Automation.AndCondition]::new(
     [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ProcessIdProperty, $ui.Id),
     [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'TrayPause'))
-# First open and Escape, warm reopens, then exercise both changes of state.
-for ($attempt = 0; $attempt -lt 7; $attempt++) {
+# Reopen after each toggle, including after the final pause. Dismissal is
+# immediate even while the offline server is still being notified.
+for ($attempt = 0; $attempt -lt 8; $attempt++) {
     $expected = if ($attempt -eq 6) { '暂停同步' } else { '恢复同步' }
+    $measurePaint = $attempt -gt 0 -and $menuColor -ne [uint32]::MaxValue -and
+        [TrayMenuTest]::ScreenColor($sampleX, $sampleY) -ne $menuColor
     $timer = [Diagnostics.Stopwatch]::StartNew()
     if (![TrayMenuTest]::PostMessage($agentWindow, 0x8001, [UIntPtr]::Zero, [IntPtr]::new(0x007b))) { throw 'Tray activation failed' }
+    if ($measurePaint) { $paint = [TrayMenuTest]::WaitForPaint($timer, $sampleX, $sampleY, $menuColor) }
     $menuItem = $null
     do {
         $menuItem = [System.Windows.Automation.AutomationElement]::RootElement.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $query)
-        if ($menuItem -and !$menuItem.Current.IsOffscreen -and $menuItem.Current.IsEnabled -and $menuItem.Current.Name -eq $expected) { break }
+        if ($menuItem -and !$menuItem.Current.IsOffscreen) { break }
         Start-Sleep -Milliseconds 10
     } while ($timer.Elapsed.TotalSeconds -lt 5)
-    if (!$menuItem -or $menuItem.Current.IsOffscreen -or !$menuItem.Current.IsEnabled -or $menuItem.Current.Name -ne $expected) { throw "Tray menu did not show $expected" }
+    if (!$menuItem -or $menuItem.Current.IsOffscreen) { throw 'Tray menu did not appear' }
     Write-Output "Tray menu callback to UI Automation: $($timer.ElapsedMilliseconds) ms"
+    if ($measurePaint) {
+        $elapsed = $paint.GetAwaiter().GetResult()
+        if ($elapsed -ge 0) { Write-Output "Tray menu callback to solid background: $elapsed ms" }
+    }
     if ([TrayMenuTest]::FindWindow([NullString]::Value, 'RustClipSync 托盘菜单') -ne $hostWindow) { throw 'Tray activation recreated the native window' }
     if ($attempt -eq 0) {
         Start-Sleep -Milliseconds 250
         Save-Screen 'tray-light-solid'
-        Write-Output "Tray item bounds: $($menuItem.Current.BoundingRectangle)"
+        $row = $menuItem.Current.BoundingRectangle
+        $sampleX = [int]($row.Right - 8)
+        $sampleY = [int]($row.Top + $row.Height / 2)
+        $menuColor = [TrayMenuTest]::ScreenColor($sampleX, $sampleY)
     }
-    if ($attempt -lt 5) {
-        $trayKeys.SendKeys('{ESC}')
-    } else {
+    # A visible menu and a completed command are separate conditions. Do not
+    # start another command until the previous request has released its pipe.
+    while (!$menuItem.Current.IsEnabled -and $timer.Elapsed.TotalSeconds -lt 10) { Start-Sleep -Milliseconds 50 }
+    if (!$menuItem.Current.IsEnabled -or $menuItem.Current.Name -ne $expected) { throw "Tray menu did not reach $expected" }
+    if ($attempt -ge 6) { Write-Output "Tray command confirmed after reopen: $($timer.ElapsedMilliseconds) ms" }
+    if ($attempt -in 5,6) {
         $menuItem.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+    } else {
+        $trayKeys.SendKeys('{ESC}')
     }
     $deadline = (Get-Date).AddSeconds(8)
     while ([TrayMenuTest]::IsWindowVisible($hostWindow) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 50 }
