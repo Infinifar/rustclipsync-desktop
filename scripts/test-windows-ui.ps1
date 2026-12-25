@@ -121,6 +121,7 @@ for ($attempt = 0; $attempt -lt 40; $attempt++) {
     Start-Sleep -Milliseconds 250
 }
 if (!$trayOpen -or $trayOpen.Current.IsOffscreen) { throw 'Tray menu did not appear' }
+Save-Screen 'tray-dark-acrylic'
 $trayAnchor = [TrayAnchorTest]::FindWindow([NullString]::Value, 'RustClipSync 托盘菜单')
 $trayPid = [uint32]0
 [TrayAnchorTest]::GetWindowThreadProcessId($trayAnchor, [ref]$trayPid) | Out-Null

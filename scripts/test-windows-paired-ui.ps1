@@ -113,6 +113,9 @@ if (!$stored.history.enabled -or $stored.history.days -ne 7) { throw 'WinUI sett
 . "$PSScriptRoot/test-windows-sensitive-ui.ps1"
 . "$PSScriptRoot/test-windows-shortcuts-ui.ps1"
 . "$PSScriptRoot/test-windows-runtime.ps1"
+Invoke-Control NavAppearance
+Select-Combo ThemeChoice '浅色'
+Select-Combo TrayMaterialChoice '纯色'
 # Closing the main window leaves the reusable tray menu and one synchronization agent.
 $ui.CloseMainWindow() | Out-Null
 Wait-ProductWindow 'RustClipSync' $false | Out-Null
@@ -134,26 +137,40 @@ $hostWindow = [TrayMenuTest]::FindWindow([NullString]::Value, 'RustClipSync 托�
 if ($agentWindow -eq [IntPtr]::Zero -or $hostWindow -eq [IntPtr]::Zero -or [TrayMenuTest]::GetProp($hostWindow, 'RustClipSync.TrayMenu.Agent') -ne $agentWindow) {
     throw 'The agent has no initialized tray menu after the main window closed'
 }
-foreach ($expected in @('恢复同步', '暂停同步')) {
+$trayKeys = New-Object -ComObject WScript.Shell
+$query = [System.Windows.Automation.AndCondition]::new(
+    [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ProcessIdProperty, $ui.Id),
+    [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'TrayPause'))
+# First open and Escape, warm reopens, then exercise both changes of state.
+for ($attempt = 0; $attempt -lt 7; $attempt++) {
+    $expected = if ($attempt -eq 6) { '暂停同步' } else { '恢复同步' }
     $timer = [Diagnostics.Stopwatch]::StartNew()
     if (![TrayMenuTest]::PostMessage($agentWindow, 0x8001, [UIntPtr]::Zero, [IntPtr]::new(0x007b))) { throw 'Tray activation failed' }
     $menuItem = $null
-    $query = [System.Windows.Automation.AndCondition]::new(
-        [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ProcessIdProperty, $ui.Id),
-        [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'TrayPause'))
     do {
         $menuItem = [System.Windows.Automation.AutomationElement]::RootElement.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $query)
-        if ($menuItem -and !$menuItem.Current.IsOffscreen) { break }
-        Start-Sleep -Milliseconds 30
+        if ($menuItem -and !$menuItem.Current.IsOffscreen -and $menuItem.Current.IsEnabled -and $menuItem.Current.Name -eq $expected) { break }
+        Start-Sleep -Milliseconds 10
     } while ($timer.Elapsed.TotalSeconds -lt 5)
-    if (!$menuItem -or $menuItem.Current.IsOffscreen -or $menuItem.Current.Name -ne $expected) { throw "Tray menu did not show $expected" }
+    if (!$menuItem -or $menuItem.Current.IsOffscreen -or !$menuItem.Current.IsEnabled -or $menuItem.Current.Name -ne $expected) { throw "Tray menu did not show $expected" }
     Write-Output "Tray menu callback to UI Automation: $($timer.ElapsedMilliseconds) ms"
     if ([TrayMenuTest]::FindWindow([NullString]::Value, 'RustClipSync 托盘菜单') -ne $hostWindow) { throw 'Tray activation recreated the native window' }
-    $menuItem.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+    if ($attempt -eq 0) {
+        Start-Sleep -Milliseconds 250
+        Save-Screen 'tray-light-solid'
+        Write-Output "Tray item bounds: $($menuItem.Current.BoundingRectangle)"
+    }
+    if ($attempt -lt 5) {
+        $trayKeys.SendKeys('{ESC}')
+    } else {
+        $menuItem.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+    }
     $deadline = (Get-Date).AddSeconds(8)
     while ([TrayMenuTest]::IsWindowVisible($hostWindow) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 50 }
     if ([TrayMenuTest]::IsWindowVisible($hostWindow)) { throw 'Tray menu did not hide after its action' }
+    Start-Sleep -Milliseconds 180
 }
+[Runtime.InteropServices.Marshal]::FinalReleaseComObject($trayKeys) | Out-Null
 Write-Output 'PASS: consecutive tray activations reused the initialized window and showed the current pause state.'
 . "$PSScriptRoot/test-windows-shortcuts-background.ps1"
 $request = @{id=[Guid]::NewGuid().ToString();ipcVersion=1;method='quit';params=@{}} | ConvertTo-Json -Compress
